@@ -1814,7 +1814,7 @@ class IntradayChartPanel(QWidget):
         painter.drawText(
             QRectF(105, self.height() - 32, self._MAIN_CARD_WIDTH - 220, 26),
             Qt.AlignmentFlag.AlignCenter,
-            f"上/下图左退右进 · PgUp/PgDn{zoom_hint}    {label}",
+            f"鼠标左右键快速切换{zoom_hint}    {label}",
         )
 
     @staticmethod
