@@ -4,6 +4,14 @@ import logging
 from pathlib import Path
 
 
+OVERLAY_FIELDS = frozenset({
+    "title", "sort", "speed", "tzero", "name", "code", "trend", "rsi", "price", "change",
+    "market", "advancers", "decliners", "flat", "average", "limit_up", "limit_down",
+    "turnover", "difference",
+})
+DEFAULT_OVERLAY_HIDDEN_FIELDS = frozenset({"code"})
+
+
 @dataclass(frozen=True)
 class UiPreferences:
     chart_auto_hide: bool
@@ -11,6 +19,8 @@ class UiPreferences:
     show_call_auction: bool = True
     quote_panel_collapsed: bool = False
     overlay_sort_mode: str = "rsi"
+    overlay_hidden_fields: frozenset[str] = DEFAULT_OVERLAY_HIDDEN_FIELDS
+    rsi_alerts_enabled: bool = True
 
 
 class UiPreferencesStore:
@@ -23,6 +33,8 @@ class UiPreferencesStore:
             return defaults
         try:
             payload = json.loads(self._path.read_text(encoding="utf-8"))
+            if not isinstance(payload, dict):
+                raise ValueError("界面设置必须是对象")
             indicator = str(payload.get("chart_indicator", defaults.chart_indicator)).lower()
             if indicator not in {"rsi", "macd", "kdj"}:
                 indicator = defaults.chart_indicator
@@ -31,6 +43,17 @@ class UiPreferencesStore:
             ).lower()
             if overlay_sort_mode not in {"rsi", "change_percent"}:
                 overlay_sort_mode = defaults.overlay_sort_mode
+            hidden_fields = payload.get("overlay_hidden_fields")
+            overlay_hidden_fields = defaults.overlay_hidden_fields
+            if isinstance(hidden_fields, list) and all(
+                isinstance(field, str) for field in hidden_fields
+            ):
+                recognized_fields = OVERLAY_FIELDS.intersection(hidden_fields)
+                if not hidden_fields or recognized_fields:
+                    overlay_hidden_fields = recognized_fields
+            rsi_alerts_enabled = payload.get("rsi_alerts_enabled")
+            if not isinstance(rsi_alerts_enabled, bool):
+                rsi_alerts_enabled = defaults.rsi_alerts_enabled
             return UiPreferences(
                 chart_auto_hide=bool(
                     payload.get("chart_auto_hide", defaults.chart_auto_hide)
@@ -45,8 +68,10 @@ class UiPreferencesStore:
                     )
                 ),
                 overlay_sort_mode=overlay_sort_mode,
+                overlay_hidden_fields=overlay_hidden_fields,
+                rsi_alerts_enabled=rsi_alerts_enabled,
             )
-        except (OSError, json.JSONDecodeError, TypeError) as error:
+        except (OSError, ValueError, TypeError) as error:
             self._logger.warning("无法读取界面设置 %s：%s", self._path, error)
             return defaults
 
@@ -54,8 +79,10 @@ class UiPreferencesStore:
         try:
             self._path.parent.mkdir(parents=True, exist_ok=True)
             temporary_path = self._path.with_suffix(".tmp")
+            payload = asdict(preferences)
+            payload["overlay_hidden_fields"] = sorted(preferences.overlay_hidden_fields)
             temporary_path.write_text(
-                json.dumps(asdict(preferences), ensure_ascii=False, indent=2),
+                json.dumps(payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
             temporary_path.replace(self._path)

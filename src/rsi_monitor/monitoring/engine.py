@@ -1,4 +1,5 @@
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, time as clock_time
 import logging
@@ -70,7 +71,7 @@ class MonitorEngine:
             detector.evaluate(self._last_rsi)
         self._signal_detector = detector
 
-    def tick(self) -> MonitorSnapshot:
+    def tick(self, *, alerts_enabled: Callable[[], bool] | None = None) -> MonitorSnapshot:
         quote = self._provider.fetch_latest_quote()
         self._logger.debug("已获取 %s 行情：%.4f", quote.symbol, quote.price)
         history_ready = True
@@ -102,6 +103,10 @@ class MonitorEngine:
                 notification_status = "未发送（集合竞价不触发信号）"
             else:
                 notification_status = "未发送（已收盘）"
+
+        if alerts_enabled is not None and not alerts_enabled():
+            event = SignalEvent(SignalCondition.NONE, False)
+            notification_status = "提醒已暂停"
 
         if event.should_notify:
             message = create_signal_notification(
@@ -143,17 +148,29 @@ class MonitorEngine:
         """获取仅用于界面展示的行情快照，不计算 RSI、信号或发送通知。"""
         return self._provider.fetch_latest_quote()
 
-    def fetch_chart_series(self, period: str, limit: int) -> ChartSeries:
+    def fetch_chart_series(
+        self, period: str, limit: int, adjustment: str = "qfq"
+    ) -> ChartSeries:
         if not isinstance(self._provider, ChartMarketDataProvider):
             raise MarketDataError("当前行情源不支持图表数据")
-        return self._provider.fetch_chart_series(period, limit)
+        if adjustment == "qfq":
+            return self._provider.fetch_chart_series(period, limit)
+        if adjustment not in self._provider.chart_adjustments:
+            raise MarketDataError("当前行情源不支持所选复权方式")
+        return self._provider.fetch_chart_series(period, limit, adjustment=adjustment)
 
     def fetch_chart_series_before(
-        self, period: str, before: datetime, limit: int
+        self, period: str, before: datetime, limit: int, adjustment: str = "qfq"
     ) -> ChartSeries | None:
         if not isinstance(self._provider, ChartMarketDataProvider):
             return None
-        return self._provider.fetch_chart_series_before(period, before, limit)
+        if adjustment == "qfq":
+            return self._provider.fetch_chart_series_before(period, before, limit)
+        if adjustment not in self._provider.chart_adjustments:
+            raise MarketDataError("当前行情源不支持所选复权方式")
+        return self._provider.fetch_chart_series_before(
+            period, before, limit, adjustment=adjustment
+        )
 
     def _update_historical_prices(self, quote: MarketQuote) -> bool:
         if not self._history_initialized:

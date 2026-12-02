@@ -3,9 +3,9 @@ from datetime import datetime, timedelta
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, QRectF, Qt
-from PySide6.QtGui import QColor, QImage, QMouseEvent, QPainter, QPen
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QHelpEvent, QImage, QMouseEvent, QPainter, QPen
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QWidget
+from PySide6.QtWidgets import QApplication, QToolTip, QWidget
 
 from rsi_monitor.market_data.base import ChartSeries, MarketBar, MarketQuote
 from rsi_monitor.ui.intraday_chart import IntradayChartPanel, MarketChartData
@@ -34,6 +34,18 @@ def create_chart_data(period: str = "intraday") -> MarketChartData:
         period=period,
         series=ChartSeries("159952", "创业板ETF广发", period, bars, 2.16),
     )
+
+
+class CurrentPriceLinePainter(QPainter):
+    def __init__(self, device):
+        super().__init__(device)
+        self.current_price_lines = []
+
+    def drawLine(self, *args):
+        pen = self.pen()
+        if pen.color().name() == "#20c4d4":
+            self.current_price_lines.append((args, pen.style()))
+        super().drawLine(*args)
 
 
 def send_mouse_click(target: QWidget, global_position: QPoint) -> None:
@@ -114,6 +126,61 @@ def test_set_data_does_not_reuse_zoom_offset_for_another_chart(qtbot) -> None:
     # Switching symbol must discard every old offset.
     panel.set_data(replace(create_chart_data("day"), symbol="600000"))
     assert panel._zoom_ranges == {}
+
+
+def test_stale_intraday_header_shows_cache_time_without_overlapping_controls(
+    qtbot,
+) -> None:
+    class RecordingPainter:
+        def __init__(self) -> None:
+            self.current_font = QFont()
+            self.texts: list[tuple[QRectF | None, str, QFont]] = []
+
+        def save(self) -> None:
+            pass
+
+        def restore(self) -> None:
+            pass
+
+        def font(self) -> QFont:
+            return QFont(self.current_font)
+
+        def setFont(self, font: QFont) -> None:
+            self.current_font = QFont(font)
+
+        def fontMetrics(self) -> QFontMetrics:
+            return QFontMetrics(self.current_font)
+
+        def setPen(self, _pen) -> None:
+            pass
+
+        def drawText(self, *arguments) -> None:
+            rectangle = arguments[0] if isinstance(arguments[0], QRectF) else None
+            self.texts.append((rectangle, arguments[-1], QFont(self.current_font)))
+
+    panel = IntradayChartPanel("rsi", quote_panel_collapsed=True)
+    qtbot.addWidget(panel)
+    data = create_chart_data("intraday")
+    assert data.series is not None
+    stale_data = replace(data, series=replace(data.series, is_stale=True))
+    painter = RecordingPainter()
+
+    panel._draw_header(painter, stale_data)
+
+    status = next(item for item in painter.texts if item[1].startswith("分时暂不可用"))
+    timestamp = next(item for item in painter.texts if item[1] == "2026-08-12 14:30:00")
+    status_rect, status_text, status_font = status
+    timestamp_rect = timestamp[0]
+    assert status_text == "分时暂不可用 · 缓存至 08-12 09:34"
+    assert status_rect is not None
+    assert timestamp_rect is not None
+    assert timestamp_rect.bottom() < status_rect.top()
+    assert status_rect.right() < panel._refresh_rect.left()
+    assert QFontMetrics(status_font).horizontalAdvance(status_text) <= status_rect.width()
+
+    fresh_painter = RecordingPainter()
+    panel._draw_header(fresh_painter, data)
+    assert all(not text.startswith("分时暂不可用") for _, text, _ in fresh_painter.texts)
 
 
 def test_open_series_never_inherits_a_solid_fill_brush() -> None:
@@ -297,6 +364,34 @@ def test_main_chart_right_click_advances_and_left_click_returns_period(qtbot) ->
     QTest.mouseClick(panel, Qt.MouseButton.LeftButton, pos=position)
 
     assert selected_periods == ["five_day", "day", "five_day"]
+
+
+def test_main_chart_mouse_period_round_trip_returns_through_day_and_five_day(qtbot) -> None:
+    selected_periods: list[str] = []
+    panel = IntradayChartPanel("rsi", quote_panel_collapsed=True)
+    qtbot.addWidget(panel)
+
+    def select_period(period: str) -> None:
+        selected_periods.append(period)
+        panel.set_data(create_chart_data(period))
+
+    panel.period_selected.connect(select_period)
+    panel.set_data(create_chart_data("intraday"))
+    panel.show()
+    qtbot.waitExposed(panel)
+    position = panel._chart_rectangles()[0].center().toPoint()
+
+    for _ in range(4):
+        QTest.mouseClick(panel, Qt.MouseButton.RightButton, pos=position)
+    assert panel._data.period == "month"
+
+    for _ in range(4):
+        QTest.mouseClick(panel, Qt.MouseButton.LeftButton, pos=position)
+
+    assert selected_periods == [
+        "five_day", "day", "week", "month", "week", "day", "five_day", "intraday"
+    ]
+    assert panel._data.period == "intraday"
 
 
 def test_lower_chart_clicks_cycle_technical_indicator(qtbot) -> None:
@@ -675,7 +770,8 @@ def test_intraday_quote_panel_uses_right_cards() -> None:
 
     main_chart, _, _ = panel._chart_rectangles()
 
-    assert main_chart.left() == 48
+    assert main_chart.left() == panel._chart_rectangles()[1].left()
+    assert 0 < main_chart.left() < main_chart.right() < panel._overview_rect().left()
     assert panel._overview_rect().left() == 728
     assert panel._order_book_rect().left() == 728
     assert panel._percent(0.3) == "+0.30%"
@@ -699,6 +795,58 @@ def test_intraday_quote_panel_uses_right_cards() -> None:
     assert overview_rows[-1] == ("市值", "120.75亿", "PE", "12.30")
 
 
+def test_sector_info_uses_header_space_and_clears_on_stock_change(qtbot, monkeypatch):
+    panel = IntradayChartPanel()
+    qtbot.addWidget(panel)
+    data = replace(create_chart_data(), symbol="002202", name="金风科技")
+    panel.set_data(data)
+    panel.set_sector_info(
+        data.symbol, "风电设备", "商业航天",
+        "行业：风电设备\n联动：商业航天\n概念：商业航天、风电",
+        change_percent=2.35,
+    )
+    panel.show()
+    qtbot.waitExposed(panel)
+    panel.grab()
+
+    rect = panel._sector_info_rect
+    assert not rect.isEmpty()
+    assert rect.left() > panel._header_quote_rect.right()
+    assert rect.right() < panel._header_time_rect.left()
+    assert rect.bottom() < panel._period_tab_rects["intraday"].top()
+    assert not rect.intersects(panel._overview_rect())
+    assert panel.size().width() == panel._EXPANDED_WIDTH
+
+    messages = []
+    monkeypatch.setattr(QToolTip, "showText", lambda *args: messages.append(args[1]))
+    point = rect.center().toPoint()
+    event = QHelpEvent(QEvent.Type.ToolTip, point, panel.mapToGlobal(point))
+    QApplication.sendEvent(panel, event)
+    assert "商业航天、风电" in messages[-1]
+
+    panel.set_quote_panel_collapsed(True)
+    panel.grab()
+    assert panel._sector_info_rect == rect
+    messages.clear()
+    QApplication.sendEvent(panel, QHelpEvent(QEvent.Type.ToolTip, point, panel.mapToGlobal(point)))
+    assert "商业航天、风电" in messages[-1]
+
+    panel.set_data(replace(data, period="day"))
+    assert panel._sector_info.linkage == "商业航天"
+    panel.set_data(replace(data, symbol="301216", name="万凯新材"))
+    assert panel._sector_info is None
+    panel.set_sector_info(data.symbol, "风电设备", "商业航天")
+    assert panel._sector_info is None
+
+    panel.set_sector_info("301216", loading=True)
+    assert panel._sector_info.loading
+    panel.grab()
+    assert not panel._sector_info_rect.isEmpty()
+    panel.set_quote_panel_collapsed(False)
+    panel.grab()
+    assert not panel._sector_info_rect.isEmpty()
+
+
 def test_zoomed_kline_keeps_ma5_and_ma60_from_full_history(qtbot) -> None:
     panel = IntradayChartPanel("rsi")
     qtbot.addWidget(panel)
@@ -717,6 +865,126 @@ def test_zoomed_kline_keeps_ma5_and_ma60_from_full_history(qtbot) -> None:
     assert ma60_values[0] == 51.5
 
 
+def test_moving_average_legend_shows_latest_values() -> None:
+    class RecordingPainter:
+        def __init__(self) -> None:
+            self.texts: list[str] = []
+
+        def save(self) -> None:
+            pass
+
+        def restore(self) -> None:
+            pass
+
+        def setPen(self, _pen) -> None:
+            pass
+
+        def setBrush(self, _brush) -> None:
+            pass
+
+        def drawPath(self, _path) -> None:
+            pass
+
+        def drawEllipse(self, *_arguments) -> None:
+            pass
+
+        def drawText(self, *arguments) -> None:
+            self.texts.append(arguments[-1])
+
+    bars = tuple(
+        MarketBar(
+            datetime(2026, 1, 1) + timedelta(days=index),
+            100 + index,
+            100 + index,
+            100 + index,
+            100 + index,
+            100,
+        )
+        for index in range(60)
+    )
+    painter = RecordingPainter()
+
+    panel = IntradayChartPanel.__new__(IntradayChartPanel)
+    panel._mouse_position = None
+    panel._draw_moving_averages(
+        painter,
+        QRectF(0, 0, 600, 300),
+        bars,
+        bars,
+        visible_start=0,
+        x_positions=tuple(float(index) for index in range(len(bars))),
+        minimum=100,
+        maximum=160,
+    )
+
+    assert painter.texts == [
+        "MA5 157.000",
+        "MA10 154.500",
+        "MA20 149.500",
+        "MA60 129.500",
+    ]
+
+
+def test_moving_average_legend_follows_hovered_bar() -> None:
+    class RecordingPainter:
+        def __init__(self) -> None:
+            self.texts: list[str] = []
+
+        def save(self) -> None:
+            pass
+
+        def restore(self) -> None:
+            pass
+
+        def setPen(self, _pen) -> None:
+            pass
+
+        def setBrush(self, _brush) -> None:
+            pass
+
+        def drawPath(self, _path) -> None:
+            pass
+
+        def drawEllipse(self, *_arguments) -> None:
+            pass
+
+        def drawText(self, *arguments) -> None:
+            self.texts.append(arguments[-1])
+
+    bars = tuple(
+        MarketBar(
+            datetime(2026, 1, 1) + timedelta(days=index),
+            100 + index,
+            100 + index,
+            100 + index,
+            100 + index,
+            100,
+        )
+        for index in range(60)
+    )
+    painter = RecordingPainter()
+    panel = IntradayChartPanel.__new__(IntradayChartPanel)
+    panel._mouse_position = QPointF(10, 10)
+    x_positions = tuple(float(index) for index in range(len(bars)))
+    panel._draw_moving_averages(
+        painter,
+        QRectF(0, 0, 600, 300),
+        bars,
+        bars,
+        visible_start=0,
+        x_positions=x_positions,
+        minimum=100,
+        maximum=160,
+    )
+
+    assert painter.texts == [
+        "MA5 108.000",
+        "MA10 105.500",
+        "MA20 --",
+        "MA60 --",
+    ]
+
+
 def test_zoom_uses_mouse_position_as_anchor() -> None:
     panel = IntradayChartPanel()
 
@@ -729,7 +997,8 @@ def test_zoom_uses_mouse_position_as_anchor() -> None:
     assert (start + end - 1) / 2 == pytest.approx(149.5, abs=1)
 
 
-def test_zoomed_kline_can_be_dragged_horizontally(qtbot) -> None:
+@pytest.mark.parametrize("period", ("day", "week", "month"))
+def test_zoomed_kline_can_be_dragged_horizontally_without_switching_period(qtbot, period) -> None:
     panel = IntradayChartPanel("rsi")
     qtbot.addWidget(panel)
     selected_periods: list[str] = []
@@ -753,11 +1022,11 @@ def test_zoomed_kline_can_be_dragged_horizontally(qtbot) -> None:
             50,
             0,
             bars[-1].timestamp,
-            "day",
-            ChartSeries("159952", "创业板ETF广发", "day", bars),
+            period,
+            ChartSeries("159952", "创业板ETF广发", period, bars),
         )
     )
-    panel._zoom_ranges["day"] = (120, 180, 240)
+    panel._zoom_ranges[period] = (120, 180, 240)
     main_chart, _, _ = panel._chart_rectangles()
     start_position = QPointF(main_chart.center())
     end_position = QPointF(start_position.x() + 120, start_position.y())
@@ -799,7 +1068,7 @@ def test_zoomed_kline_can_be_dragged_horizontally(qtbot) -> None:
         ),
     )
 
-    start, end = panel._visible_range("day", len(bars))
+    start, end = panel._visible_range(period, len(bars))
     assert start < 120
     assert end - start == 60
     assert panel._pan_start_position is None
@@ -807,7 +1076,8 @@ def test_zoomed_kline_can_be_dragged_horizontally(qtbot) -> None:
     assert selected_periods == []
 
 
-def test_kline_pan_requests_more_history_at_left_edge(qtbot) -> None:
+@pytest.mark.parametrize("period", ("day", "week", "month"))
+def test_kline_pan_requests_more_history_at_left_edge(qtbot, period) -> None:
     panel = IntradayChartPanel("rsi", quote_panel_collapsed=True)
     qtbot.addWidget(panel)
     bars = tuple(
@@ -829,11 +1099,11 @@ def test_kline_pan_requests_more_history_at_left_edge(qtbot) -> None:
             50,
             0,
             bars[-1].timestamp,
-            "day",
-            ChartSeries("159952", "创业板ETF广发", "day", bars),
+            period,
+            ChartSeries("159952", "创业板ETF广发", period, bars),
         )
     )
-    panel._zoom_ranges["day"] = (0, 60, len(bars))
+    panel._zoom_ranges[period] = (0, 60, len(bars))
     requested: list[str] = []
     panel.history_requested.connect(requested.append)
     panel.show()
@@ -846,7 +1116,7 @@ def test_kline_pan_requests_more_history_at_left_edge(qtbot) -> None:
     QTest.mouseMove(panel, end)
     QTest.mouseRelease(panel, Qt.MouseButton.LeftButton, pos=end)
 
-    assert requested == ["day"]
+    assert requested == [period]
 
 
 def test_short_kline_page_keeps_left_edge_available_for_history_loading() -> None:
@@ -861,6 +1131,124 @@ def test_short_kline_page_keeps_left_edge_available_for_history_loading() -> Non
 
     assert (new_start, new_end) == (0, 100)
     assert panel._zoom_ranges["day"] == (0, 100, 100)
+
+
+@pytest.mark.parametrize("period", ("day", "week", "month"))
+@pytest.mark.parametrize("start", (0, 25))
+def test_history_page_keeps_visible_dates_when_added_on_left(qtbot, period, start) -> None:
+    panel = IntradayChartPanel("rsi", quote_panel_collapsed=True)
+    qtbot.addWidget(panel)
+    bars = tuple(
+        MarketBar(datetime(2024, 1, 1) + timedelta(days=index), 10, 11, 9, 10, 100)
+        for index in range(480)
+    )
+    data = replace(
+        create_chart_data(period),
+        series=ChartSeries("159952", "测试", period, bars[240:]),
+    )
+    panel.set_data(data)
+    panel._zoom_ranges[period] = (start, start + 60, 240)
+    old_visible = data.series.bars[start : start + 60]
+
+    panel.prepend_history(period, 240)
+    panel.set_data(replace(data, series=replace(data.series, bars=bars)))
+
+    new_start, new_end = panel._visible_range(period, len(bars))
+    assert bars[new_start:new_end] == old_visible
+    assert panel._pan_start_position is None
+
+
+def send_pan_event(panel, event_type, position, pressed=True) -> None:
+    QApplication.sendEvent(
+        panel,
+        QMouseEvent(
+            event_type,
+            position,
+            position,
+            QPointF(panel.mapToGlobal(position.toPoint())),
+            Qt.MouseButton.NoButton if event_type == QEvent.Type.MouseMove else Qt.MouseButton.LeftButton,
+            Qt.MouseButton.LeftButton if pressed else Qt.MouseButton.NoButton,
+            Qt.KeyboardModifier.NoModifier,
+        ),
+    )
+
+
+@pytest.mark.parametrize("period", ("day", "week", "month"))
+def test_loading_history_during_drag_keeps_gesture_and_rebases_at_pointer(qtbot, period) -> None:
+    panel = IntradayChartPanel("rsi", quote_panel_collapsed=True)
+    qtbot.addWidget(panel)
+    bars = tuple(
+        MarketBar(datetime(2024, 1, 1) + timedelta(days=index), 10, 11, 9, 10, 100)
+        for index in range(480)
+    )
+    data = replace(
+        create_chart_data(period),
+        series=ChartSeries("159952", "测试", period, bars[240:]),
+    )
+    panel.set_data(data)
+    panel._zoom_ranges[period] = (0, 60, 240)
+    chart = panel._chart_rectangles()[0]
+    origin = chart.center()
+    pointer = origin + QPointF(80, 0)
+    send_pan_event(panel, QEvent.Type.MouseButtonPress, origin)
+    send_pan_event(panel, QEvent.Type.MouseMove, pointer)
+    assert panel._is_panning
+
+    panel.prepend_history(period, 240)
+    panel.set_data(replace(data, series=replace(data.series, bars=bars)))
+
+    assert panel._is_panning
+    assert panel._pan_start_position == pointer
+    assert panel._visible_range(period, 480) == (240, 300)
+    send_pan_event(panel, QEvent.Type.MouseMove, pointer)
+    assert panel._visible_range(period, 480) == (240, 300)
+    pointer += QPointF(panel._bar_slot_width(chart.width(), 60), 0)
+    send_pan_event(panel, QEvent.Type.MouseMove, pointer)
+    assert panel._visible_range(period, 480) == (239, 299)
+    send_pan_event(panel, QEvent.Type.MouseButtonRelease, pointer, pressed=False)
+    assert not panel._is_panning
+    assert panel._pan_start_position is None
+
+
+@pytest.mark.parametrize("period", ("day", "week", "month"))
+def test_drag_prefetches_before_edge_without_repeating_or_fetching_on_reverse(qtbot, period) -> None:
+    panel = IntradayChartPanel("rsi", quote_panel_collapsed=True)
+    qtbot.addWidget(panel)
+    bars = tuple(
+        MarketBar(datetime(2024, 1, 1) + timedelta(days=index), 10, 11, 9, 10, 100)
+        for index in range(240)
+    )
+    panel.set_data(replace(
+        create_chart_data(period),
+        series=ChartSeries("159952", "测试", period, bars),
+    ))
+    panel._zoom_ranges[period] = (40, 100, 240)
+    requested = []
+    panel.history_requested.connect(requested.append)
+    chart = panel._chart_rectangles()[0]
+    slot = panel._bar_slot_width(chart.width(), 60)
+    origin = chart.center()
+    pointer = origin + QPointF(slot * 11, 0)
+    send_pan_event(panel, QEvent.Type.MouseButtonPress, origin)
+    send_pan_event(panel, QEvent.Type.MouseMove, pointer)
+    assert panel._visible_range(period, 240) == (29, 89)
+    assert requested == [period]
+    pointer += QPointF(slot, 0)
+    send_pan_event(panel, QEvent.Type.MouseMove, pointer)
+    assert requested == [period]
+
+    panel.history_request_finished(period)
+    pointer -= QPointF(slot, 0)
+    send_pan_event(panel, QEvent.Type.MouseMove, pointer)
+    assert requested == [period]
+    pointer += QPointF(slot, 0)
+    send_pan_event(panel, QEvent.Type.MouseMove, pointer)
+    assert requested == [period, period]
+    panel.history_request_finished(period, exhausted=True)
+    pointer += QPointF(slot, 0)
+    send_pan_event(panel, QEvent.Type.MouseMove, pointer)
+    assert requested == [period, period]
+    send_pan_event(panel, QEvent.Type.MouseButtonRelease, pointer, pressed=False)
 
 
 def test_intraday_price_range_uses_exact_largest_downside_deviation() -> None:
@@ -917,6 +1305,9 @@ def test_five_day_price_labels_use_common_baseline() -> None:
 
         def setPen(self, pen) -> None:
             pass
+
+        def fontMetrics(self) -> QFontMetrics:
+            return QFontMetrics(QFont())
 
         def drawText(self, *arguments) -> None:
             self.rectangles.append(arguments[0])
@@ -1002,7 +1393,9 @@ def test_quote_panel_can_collapse_to_compact_width_and_expand(qtbot) -> None:
     panel.set_quote_panel_collapsed(True)
 
     assert panel.size().width() == 720
-    assert panel._chart_rectangles()[0].left() == 48
+    main, volume, indicator = panel._chart_rectangles()
+    assert main.left() == volume.left() == indicator.left()
+    assert 0 < main.left() < main.right() <= panel.width()
     assert changes == [True]
 
     panel.set_quote_panel_collapsed(False)
@@ -1044,6 +1437,29 @@ def test_header_tabs_and_refresh_are_directly_clickable(qtbot) -> None:
     assert selected_periods == ["day"]
     assert panel.indicator == "macd"
     assert refreshed == [True]
+    assert panel.isVisible()
+
+
+@pytest.mark.parametrize("period", ("five_day", "month"))
+def test_five_day_and_month_tabs_can_be_selected_directly(qtbot, period) -> None:
+    selected_periods: list[str] = []
+    panel = IntradayChartPanel("rsi", quote_panel_collapsed=True)
+    qtbot.addWidget(panel)
+    panel.period_selected.connect(selected_periods.append)
+    panel.set_data(create_chart_data("day"))
+    panel.show()
+    qtbot.waitExposed(panel)
+    image = QImage(panel.size(), QImage.Format.Format_ARGB32)
+    image.fill(0)
+    panel.render(image)
+
+    QTest.mouseClick(
+        panel,
+        Qt.MouseButton.LeftButton,
+        pos=panel._period_tab_rects[period].center().toPoint(),
+    )
+
+    assert selected_periods == [period]
     assert panel.isVisible()
 
 
@@ -1210,3 +1626,84 @@ def test_chart_outside_click_respects_disabled_auto_hide(qtbot) -> None:
     send_mouse_click(outside, outside_position)
 
     assert panel.isVisible()
+
+
+@pytest.mark.parametrize("period", ("intraday", "five_day", "day", "week", "month"))
+def test_current_price_line_is_cyan_dashed_for_price_charts(qtbot, period) -> None:
+    panel = IntradayChartPanel()
+    qtbot.addWidget(panel)
+    data = create_chart_data(period)
+    panel.set_data(data)
+    chart, _, _ = panel._chart_rectangles()
+    bars = data.series.bars
+    positions = panel._bar_x_positions(chart, bars, period)
+    minimum, maximum = panel._price_range(bars, data.series)
+    image = QImage(panel.size(), QImage.Format.Format_ARGB32)
+    painter = CurrentPriceLinePainter(image)
+    panel._draw_price_chart(
+        painter, chart, bars, bars, 0, data.series, positions, minimum, maximum
+    )
+    painter.end()
+
+    assert len(painter.current_price_lines) == 1
+    assert painter.current_price_lines[0][1] == Qt.PenStyle.DashLine
+    start, end = painter.current_price_lines[0][0]
+    expected_y = panel._value_y(data.price, chart, minimum, maximum)
+    assert start.x() == pytest.approx(chart.left())
+    assert end.x() == pytest.approx(chart.right())
+    assert start.y() == pytest.approx(expected_y)
+    assert end.y() == pytest.approx(expected_y)
+
+
+def test_hfq_current_price_line_uses_adjusted_latest_price(qtbot) -> None:
+    panel = IntradayChartPanel()
+    qtbot.addWidget(panel)
+    bars = tuple(
+        MarketBar(datetime(2026, 1, 1) + timedelta(days=index), 20, 24, 20, 22, 100)
+        for index in range(3)
+    )
+    data = MarketChartData(
+        "TEST", "测试", 12, 50, 0, bars[-1].timestamp, "day",
+        ChartSeries(
+            "TEST", "测试", "day", bars, adjustment="hfq", adjusted_latest_price=22
+        ),
+    )
+    panel.set_data(data)
+    chart, _, _ = panel._chart_rectangles()
+    positions = panel._bar_x_positions(chart, bars, "day")
+    minimum, maximum = panel._price_range(bars, data.series)
+    image = QImage(panel.size(), QImage.Format.Format_ARGB32)
+    painter = CurrentPriceLinePainter(image)
+    panel._draw_price_chart(
+        painter, chart, bars, bars, 0, data.series, positions, minimum, maximum
+    )
+    painter.end()
+
+    assert len(painter.current_price_lines) == 1
+    start, _ = painter.current_price_lines[0][0]
+    assert start.y() == pytest.approx(panel._value_y(22, chart, minimum, maximum))
+
+
+def test_current_price_line_is_hidden_when_price_is_outside_historical_range(qtbot) -> None:
+    panel = IntradayChartPanel()
+    qtbot.addWidget(panel)
+    bars = tuple(
+        MarketBar(datetime(2026, 1, 1) + timedelta(days=index), 10, 11, 9, 10, 100)
+        for index in range(3)
+    )
+    data = MarketChartData(
+        "TEST", "测试", 100, 50, 0, bars[-1].timestamp, "day",
+        ChartSeries("TEST", "测试", "day", bars, previous_close=10),
+    )
+    panel.set_data(data)
+    chart, _, _ = panel._chart_rectangles()
+    positions = panel._bar_x_positions(chart, bars, "day")
+    minimum, maximum = panel._price_range(bars, data.series)
+    image = QImage(panel.size(), QImage.Format.Format_ARGB32)
+    painter = CurrentPriceLinePainter(image)
+    panel._draw_price_chart(
+        painter, chart, bars, bars, 0, data.series, positions, minimum, maximum
+    )
+    painter.end()
+
+    assert painter.current_price_lines == []

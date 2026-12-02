@@ -20,3 +20,7 @@ src/stock_rsi_monitor.egg-info/
 
 # Release archives
 *.zip
+
+/RSIWatch.exe
+/RSIWatchData/
+/startup_error.log

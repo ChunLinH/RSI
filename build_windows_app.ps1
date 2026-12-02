@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $projectRoot
 $releasePath = Join-Path $projectRoot "RSIWatch.exe"
@@ -11,6 +11,25 @@ $runningApp = Get-CimInstance Win32_Process -Filter "Name = 'RSIWatch.exe'" |
     Where-Object { $_.ExecutablePath -eq $releasePath }
 if ($runningApp) {
     throw "$releasePath 正在运行，请从系统托盘退出程序后重新打包。"
+}
+
+# Build on the temporary drive when the project drive cannot fit the artifacts.
+$buildScratchRoot = $null
+$driveName = [IO.Path]::GetPathRoot($projectRoot).TrimEnd('\').TrimEnd(':')
+$projectDrive = Get-PSDrive -Name $driveName -ErrorAction SilentlyContinue
+if ($null -ne $projectDrive -and $projectDrive.Free -lt 512MB) {
+    foreach ($oldBuildDirectory in @($stagingRoot, $buildRoot)) {
+        if ((Split-Path -Parent ([IO.Path]::GetFullPath($oldBuildDirectory))) -ne $projectRoot) {
+            throw "临时打包目录超出项目：$oldBuildDirectory"
+        }
+    }
+    Remove-Item -LiteralPath $stagingRoot, $buildRoot -Recurse -Force -ErrorAction SilentlyContinue
+    $buildScratchRoot = Join-Path ([IO.Path]::GetTempPath()) ("RSIWatchBuild-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $buildScratchRoot | Out-Null
+    $stagingRoot = Join-Path $buildScratchRoot 'dist-staging'
+    $buildRoot = Join-Path $buildScratchRoot 'build-staging'
+    $stagedReleasePath = Join-Path $stagingRoot 'RSIWatch.exe'
+    Write-Host "项目盘空间不足，使用临时打包目录：$buildScratchRoot"
 }
 
 py -3 -m pip install -r requirements.txt
@@ -26,7 +45,13 @@ if (-not (Test-Path $icuLibrary)) {
     throw "无法定位 Qt 所需的 ICU 运行库：$icuLibrary"
 }
 
-Remove-Item -Recurse -Force $stagingRoot, $buildRoot -ErrorAction SilentlyContinue
+foreach ($buildDirectory in @($stagingRoot, $buildRoot)) {
+    $expectedParent = if ($buildScratchRoot) { $buildScratchRoot } else { $projectRoot }
+    if ((Split-Path -Parent ([IO.Path]::GetFullPath($buildDirectory))) -ne $expectedParent) {
+        throw "临时打包目录超出指定目录：$buildDirectory"
+    }
+}
+Remove-Item -LiteralPath $stagingRoot, $buildRoot -Recurse -Force -ErrorAction SilentlyContinue
 $buildPathEntries = @(
     $env:PATH -split [IO.Path]::PathSeparator | Where-Object {
         $entry = $_.Trim()
@@ -66,4 +91,7 @@ if (Test-Path $releasePath) {
 Move-Item -Force $stagedReleasePath $releasePath
 Remove-Item -Recurse -Force $stagingRoot -ErrorAction SilentlyContinue
 Remove-Item -Recurse -Force $buildRoot -ErrorAction SilentlyContinue
+if ($buildScratchRoot) {
+    Remove-Item -LiteralPath $buildScratchRoot -ErrorAction SilentlyContinue
+}
 Write-Host "已生成：$releasePath"

@@ -82,6 +82,39 @@ def test_engine_calculates_three_rsi_periods_but_signals_on_rsi_six() -> None:
     assert "RSI(6)：100.00" in notifier.messages[0].content
 
 
+def test_pausing_alerts_preserves_live_rsi_and_does_not_replay_a_signal() -> None:
+    notifier = CollectingNotifier()
+    engine = MonitorEngine(
+        provider=FixedQuoteProvider([1, 2, 3, 4, 5, 3, 1]),
+        rsi_calculator=RsiCalculator(3),
+        signal_detector=SignalDetector(30, 70),
+        notifier=notifier,
+        price_history_size=10,
+    )
+    enabled = False
+
+    def alerts_enabled() -> bool:
+        return enabled
+
+    paused = [engine.tick(alerts_enabled=alerts_enabled) for _ in range(4)][-1]
+    assert paused.quote.price == 4
+    assert paused.rsi == 100
+    assert paused.signal is SignalCondition.NONE
+    assert paused.notification_status == "提醒已暂停"
+    assert notifier.messages == []
+
+    enabled = True
+    resumed = engine.tick(alerts_enabled=alerts_enabled)
+    assert resumed.quote.price == 5
+    assert resumed.signal is SignalCondition.SELL
+    assert notifier.messages == []
+
+    engine.tick(alerts_enabled=alerts_enabled)
+    crossing = engine.tick(alerts_enabled=alerts_enabled)
+    assert crossing.signal is SignalCondition.BUY
+    assert len(notifier.messages) == 1
+
+
 class HistoricalQuoteProvider(HistoricalMarketDataProvider):
     def __init__(self, prices: list[float]) -> None:
         self._quotes = [

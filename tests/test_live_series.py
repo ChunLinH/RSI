@@ -1,6 +1,8 @@
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+import pytest
+
 from rsi_monitor.market_data.base import ChartSeries, MarketBar, MarketQuote
 from rsi_monitor.market_data.live_series import apply_live_quote
 
@@ -147,3 +149,100 @@ def test_stale_or_closed_quote_never_changes_chart() -> None:
 
     assert stale is series
     assert closed is series
+
+
+def test_live_quote_does_not_bridge_stale_intraday_or_five_day_history() -> None:
+    cached_at = datetime(2026, 8, 13, 10, 11, tzinfo=TIMEZONE)
+    current = quote(datetime(2026, 8, 13, 10, 26), 2.3)
+
+    for period in ("intraday", "five_day"):
+        series = ChartSeries(
+            "159952",
+            "创业板ETF广发",
+            period,
+            (MarketBar(cached_at, 2.2, 2.2, 2.2, 2.2, 100),),
+            is_stale=True,
+        )
+
+        assert apply_live_quote(series, current) is series
+        assert series.bars[-1].timestamp == cached_at
+        assert series.is_stale is True
+
+
+def test_live_quote_still_updates_stale_long_period_series() -> None:
+    timestamp = datetime(2026, 8, 13, tzinfo=TIMEZONE)
+    series = ChartSeries(
+        "159952",
+        "创业板ETF广发",
+        "day",
+        (MarketBar(timestamp, 2.2, 2.2, 2.2, 2.2, 100),),
+        is_stale=True,
+    )
+
+    updated = apply_live_quote(
+        series,
+        quote(
+            datetime(2026, 8, 13, 10, 26),
+            2.3,
+            open_price=2.2,
+            high_price=2.31,
+            low_price=2.19,
+        ),
+    )
+
+    assert updated.bars[-1].close == 2.3
+    assert updated.is_stale is False
+
+
+@pytest.mark.parametrize("live_turnover, expected", ((3.25, 3.25), (0.0, 0.0), (None, 2.5)))
+def test_live_daily_turnover_updates_without_changing_historical_bars(live_turnover, expected) -> None:
+    historical = MarketBar(
+        datetime(2026, 8, 12, tzinfo=TIMEZONE), 2.2, 2.3, 2.1, 2.2, 100,
+        turnover_rate=7.81,
+    )
+    latest = MarketBar(
+        datetime(2026, 8, 13, tzinfo=TIMEZONE), 2.2, 2.3, 2.1, 2.2, 100,
+        turnover_rate=2.5,
+    )
+    series = ChartSeries("159952", "创业板ETF广发", "day", (historical, latest))
+
+    updated = apply_live_quote(
+        series, quote(datetime(2026, 8, 13, 11, 12), 2.3, turnover_rate=live_turnover)
+    )
+
+    assert updated.bars[0] is historical
+    assert updated.bars[0].turnover_rate == 7.81
+    assert updated.bars[-1].turnover_rate == expected
+
+
+@pytest.mark.parametrize("period", ("week", "month", "year", "5min"))
+def test_live_update_preserves_period_turnover_instead_of_using_daily_value(period) -> None:
+    timestamp = datetime(2026, 8, 13, 11, 15, tzinfo=TIMEZONE)
+    bar = MarketBar(timestamp, 2.2, 2.3, 2.1, 2.2, 100, turnover_rate=15.75)
+    series = ChartSeries("159952", "创业板ETF广发", period, (bar,))
+
+    updated = apply_live_quote(
+        series, quote(datetime(2026, 8, 13, 11, 12), 2.3, turnover_rate=3.25)
+    )
+
+    assert len(updated.bars) == 1
+    assert updated.bars[-1].turnover_rate == 15.75
+
+
+@pytest.mark.parametrize(
+    "period, expected", (("day", 3.25), ("week", None), ("month", None), ("year", None), ("5min", None))
+)
+def test_new_live_bar_only_uses_daily_turnover_for_daily_period(period, expected) -> None:
+    historical = MarketBar(
+        datetime(2025, 7, 1, tzinfo=TIMEZONE), 2.2, 2.3, 2.1, 2.2, 100,
+        turnover_rate=7.81,
+    )
+    series = ChartSeries("159952", "创业板ETF广发", period, (historical,))
+
+    updated = apply_live_quote(
+        series, quote(datetime(2026, 8, 13, 11, 12), 2.3, turnover_rate=3.25)
+    )
+
+    assert len(updated.bars) == 2
+    assert updated.bars[0] is historical
+    assert updated.bars[-1].turnover_rate == expected

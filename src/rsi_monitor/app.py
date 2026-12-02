@@ -1,3 +1,4 @@
+from dataclasses import replace
 import logging
 import os
 from shutil import copy2
@@ -9,10 +10,14 @@ from PySide6.QtWidgets import QApplication
 from rsi_monitor.config import AppConfig, load_config
 from rsi_monitor.indicators.rsi import RsiCalculator
 from rsi_monitor.market_data.breadth import EastmoneyMarketBreadthProvider
+from rsi_monitor.market_data.convertible_rsi import T0RsiScanner
+from rsi_monitor.market_data.sector_linkage import SectorLinkageProvider
 from rsi_monitor.market_data.security_search import TencentSecuritySearcher
+from rsi_monitor.market_data.speed_ranking import fetch_speed_ranking
 from rsi_monitor.market_data.tencent_china import TencentChinaMarketDataProvider
 from rsi_monitor.monitoring.engine import MonitorEngine
 from rsi_monitor.monitoring.session_store import MonitorSessionStore
+from rsi_monitor.monitoring.watchlist_db import SqliteMonitorSessionStore
 from rsi_monitor.notifications.base import NotificationProvider, NotificationResult
 from rsi_monitor.notifications.console import ConsoleNotificationProvider
 from rsi_monitor.notifications.formatters import create_test_notification
@@ -21,6 +26,10 @@ from rsi_monitor.notifications.wxpusher import WxPusherNotifier
 from rsi_monitor.signals.evaluator import SignalDetector
 from rsi_monitor.ui.main_window import MainWindow
 from rsi_monitor.ui.preferences import UiPreferences, UiPreferencesStore
+from rsi_monitor.ui.single_instance import (
+    activate_existing_window,
+    create_single_instance_server,
+)
 
 
 def create_notifier(config: AppConfig) -> NotificationProvider:
@@ -111,15 +120,23 @@ def create_monitor_session_store(config: AppConfig, project_root: Path) -> Monit
     """将监控清单保存在 Windows 用户数据目录，避免更新 EXE 后丢失。"""
     configured_path = Path(config.monitor_state_file_path)
     if configured_path.is_absolute():
-        state_path = configured_path
-    else:
-        state_path = _user_data_root(project_root) / configured_path.name
+        return MonitorSessionStore(configured_path)
+
+    data_root = _user_data_root(project_root)
+    state_path = data_root / configured_path.name
 
     legacy_path = project_root / configured_path
-    if state_path != legacy_path and not state_path.exists() and legacy_path.exists():
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        copy2(legacy_path, state_path)
-        logging.getLogger(__name__).info("已迁移旧监控清单到 %s", state_path)
+    if data_root == project_root / "RSIWatchData":
+        _migrate_file_once(
+            state_path,
+            (
+                _preferred_user_data_root(project_root) / configured_path.name,
+                legacy_path,
+            ),
+            "监控清单",
+        )
+    elif state_path != legacy_path:
+        _migrate_file_once(state_path, (legacy_path,), "监控清单")
     return MonitorSessionStore(state_path)
 
 
@@ -133,24 +150,101 @@ def create_market_cache_directory(config: AppConfig, project_root: Path) -> Path
 
 
 def create_ui_preferences_store(project_root: Path) -> UiPreferencesStore:
-    return UiPreferencesStore(_user_data_root(project_root) / "ui_preferences.json")
+    data_root = _user_data_root(project_root)
+    preferences_path = data_root / "ui_preferences.json"
+    if data_root == project_root / "RSIWatchData":
+        _migrate_file_once(
+            preferences_path,
+            (_preferred_user_data_root(project_root) / "ui_preferences.json",),
+            "界面设置",
+        )
+    return UiPreferencesStore(preferences_path)
 
 
 def _user_data_root(project_root: Path) -> Path:
+    fallback_root = project_root / "RSIWatchData"
+    if fallback_root.is_dir():
+        return fallback_root
+
+    preferred_root = _preferred_user_data_root(project_root)
+    try:
+        preferred_root.mkdir(parents=True, exist_ok=True)
+        return preferred_root
+    except OSError as error:
+        fallback_root.mkdir(parents=True, exist_ok=True)
+        logging.getLogger(__name__).warning(
+            "无法使用用户数据目录 %s（%s），保存目录已回退到 %s",
+            preferred_root,
+            error,
+            fallback_root,
+        )
+        return fallback_root
+
+
+def _preferred_user_data_root(project_root: Path) -> Path:
     return Path(os.environ.get("LOCALAPPDATA", project_root)) / "RSIWatch"
+
+
+def _migrate_file_once(
+    target: Path, sources: tuple[Path, ...], description: str
+) -> None:
+    if target.exists():
+        return
+    logger = logging.getLogger(__name__)
+    for source in dict.fromkeys(sources):
+        if source == target or not source.exists():
+            continue
+        if target.exists():
+            return
+        try:
+            copy2(source, target)
+        except OSError as error:
+            logger.warning(
+                "无法将旧%s从 %s 迁移到 %s：%s",
+                description,
+                source,
+                target,
+                error,
+            )
+            if target.exists():
+                return
+            continue
+        logger.info("已迁移旧%s到 %s", description, target)
+        return
 
 
 def main() -> None:
     project_root = Path(sys.executable).parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parents[2]
     config = load_config(ensure_config_file(project_root))
+    if "--verify-watchlist-intraday" in sys.argv:
+        config = replace(config, notification_enabled=False)
     configure_logging(config, project_root)
-    monitor_session_store = create_monitor_session_store(config, project_root)
+    application = QApplication(sys.argv)
+    legacy_store = create_monitor_session_store(config, project_root)
+    database_path = legacy_store.path.with_suffix(".sqlite3")
+    instance_server = create_single_instance_server(application, database_path)
+    if instance_server is None:
+        return
+    monitor_session_store = SqliteMonitorSessionStore(database_path, legacy_store)
+    saved_monitors = monitor_session_store.load()
+    logging.getLogger(__name__).info(
+        "自选加载：%s，%d 个，状态：%s",
+        database_path,
+        len(saved_monitors),
+        monitor_session_store.load_error or "正常",
+    )
     market_cache_directory = create_market_cache_directory(config, project_root)
     market_breadth_provider = EastmoneyMarketBreadthProvider(
         timeout_seconds=config.market_request_timeout_seconds,
         max_retries=config.max_retries,
         retry_delay_seconds=config.retry_delay_seconds,
         cache_directory=market_cache_directory,
+    )
+    application.aboutToQuit.connect(market_breadth_provider.close)
+    t0_rsi_scanner = T0RsiScanner(timeout_seconds=min(config.market_request_timeout_seconds, 3))
+    application.aboutToQuit.connect(t0_rsi_scanner.close)
+    sector_linkage_provider = SectorLinkageProvider(
+        timeout_seconds=min(config.market_request_timeout_seconds, 3)
     )
     security_searcher = TencentSecuritySearcher(
         timeout_seconds=min(config.market_request_timeout_seconds, 3),
@@ -167,7 +261,6 @@ def main() -> None:
             overlay_sort_mode="rsi",
         )
     )
-    application = QApplication(sys.argv)
     window = MainWindow(
         engine_factory=lambda symbol, period, buy, sell: create_engine(
             config, symbol, period, buy, sell, market_cache_directory
@@ -183,19 +276,139 @@ def main() -> None:
             config, symbol, interval
         ),
         refresh_interval_seconds=config.refresh_interval_seconds,
-        saved_monitors=monitor_session_store.load(),
+        saved_monitors=saved_monitors,
         session_saver=monitor_session_store.save,
+        session_load_error=monitor_session_store.load_error,
+        session_load_notice=monitor_session_store.notice,
+        session_recoverer=monitor_session_store.recover,
         chart_data_limit=config.chart_data_limit,
         initial_chart_auto_hide=preferences.chart_auto_hide,
         initial_chart_indicator=preferences.chart_indicator,
+        initial_chart_adjustment="qfq",
         initial_show_call_auction=preferences.show_call_auction,
         initial_quote_panel_collapsed=preferences.quote_panel_collapsed,
         initial_overlay_sort_mode=preferences.overlay_sort_mode,
+        initial_overlay_hidden_fields=preferences.overlay_hidden_fields,
+        initial_rsi_alerts_enabled=preferences.rsi_alerts_enabled,
         preference_saver=preferences_store.save,
         chart_refresh_interval_seconds=config.chart_refresh_interval_seconds,
-        market_breadth_fetcher=market_breadth_provider.fetch_all_a,
+        market_breadth_fetcher=market_breadth_provider.fetch_live,
+        speed_ranking_fetcher=lambda: fetch_speed_ranking(
+            timeout_seconds=min(config.market_request_timeout_seconds, 3)
+        ),
+        convertible_rsi_fetcher=t0_rsi_scanner.fetch,
+        sector_info_fetcher=sector_linkage_provider.fetch,
+        watchlist_intraday_fetcher=lambda symbol: TencentChinaMarketDataProvider(
+            symbol, min(config.market_request_timeout_seconds, 3), 1, 0,
+        ).fetch_chart_series("intraday", 242),
         security_searcher=security_searcher.search,
+    )
+    instance_server.newConnection.connect(
+        lambda: activate_existing_window(instance_server, window.restore_from_tray)
     )
     application.setQuitOnLastWindowClosed(not window.has_system_tray)
     window.show()
+    if "--verify-charts" in sys.argv:
+        from argparse import ArgumentParser
+        from rsi_monitor.ui.packaged_check import start_packaged_chart_check
+
+        parser = ArgumentParser()
+        parser.add_argument("--verify-charts", required=True)
+        parser.add_argument("--verify-symbol", default="300750")
+        options, _ = parser.parse_known_args()
+        start_packaged_chart_check(window, options.verify_charts, options.verify_symbol)
+    elif "--verify-auction-window" in sys.argv:
+        from argparse import ArgumentParser
+        from rsi_monitor.ui.packaged_auction_check import start_packaged_auction_check
+
+        parser = ArgumentParser()
+        parser.add_argument("--verify-auction-window", required=True)
+        parser.add_argument("--verify-symbol", default="300604")
+        options, _ = parser.parse_known_args()
+        start_packaged_auction_check(window, options.verify_auction_window, options.verify_symbol)
+    elif "--verify-market-breadth" in sys.argv:
+        from argparse import ArgumentParser
+        from rsi_monitor.ui.packaged_breadth_check import start_packaged_breadth_check
+
+        parser = ArgumentParser()
+        parser.add_argument("--verify-market-breadth", required=True)
+        options, _ = parser.parse_known_args()
+        start_packaged_breadth_check(window, options.verify_market_breadth)
+    elif "--verify-chart-pan" in sys.argv:
+        from argparse import ArgumentParser
+        from rsi_monitor.ui.packaged_pan_check import start_packaged_pan_check
+
+        parser = ArgumentParser()
+        parser.add_argument("--verify-chart-pan", required=True)
+        parser.add_argument("--verify-symbol", default="600000")
+        options, _ = parser.parse_known_args()
+        start_packaged_pan_check(window, options.verify_chart_pan, options.verify_symbol)
+    elif "--verify-price-axis" in sys.argv:
+        from argparse import ArgumentParser
+        from rsi_monitor.ui.packaged_check import start_packaged_axis_check
+
+        parser = ArgumentParser()
+        parser.add_argument("--verify-price-axis", required=True)
+        parser.add_argument("--verify-symbol", default="000001")
+        options, _ = parser.parse_known_args()
+        start_packaged_axis_check(window, options.verify_price_axis, options.verify_symbol)
+    elif "--verify-zoom-layout" in sys.argv:
+        from argparse import ArgumentParser
+        from rsi_monitor.ui.packaged_check import start_packaged_zoom_layout_check
+
+        parser = ArgumentParser()
+        parser.add_argument("--verify-zoom-layout", required=True)
+        parser.add_argument("--verify-symbol", default="300604")
+        options, _ = parser.parse_known_args()
+        start_packaged_zoom_layout_check(window, options.verify_zoom_layout, options.verify_symbol)
+    elif "--verify-historical-turnover" in sys.argv:
+        from argparse import ArgumentParser
+        from rsi_monitor.ui.packaged_turnover_check import start_packaged_turnover_check
+
+        parser = ArgumentParser()
+        parser.add_argument("--verify-historical-turnover", required=True)
+        parser.add_argument("--verify-symbol", default="159558")
+        options, _ = parser.parse_known_args()
+        start_packaged_turnover_check(window, options.verify_historical_turnover, options.verify_symbol)
+    elif "--verify-convertible-rsi" in sys.argv:
+        from argparse import ArgumentParser
+        from rsi_monitor.ui.packaged_convertible_rsi_check import start_packaged_convertible_rsi_check
+
+        parser = ArgumentParser()
+        parser.add_argument("--verify-convertible-rsi", required=True)
+        options, _ = parser.parse_known_args()
+        start_packaged_convertible_rsi_check(window, options.verify_convertible_rsi)
+    elif "--verify-sector-linkage" in sys.argv:
+        from argparse import ArgumentParser
+        from rsi_monitor.ui.packaged_sector_check import start_packaged_sector_check
+
+        parser = ArgumentParser()
+        parser.add_argument("--verify-sector-linkage", required=True)
+        options, _ = parser.parse_known_args()
+        start_packaged_sector_check(window, options.verify_sector_linkage)
+    elif "--verify-watchlist-intraday" in sys.argv:
+        from argparse import ArgumentParser
+        from rsi_monitor.ui.packaged_watchlist_intraday_check import start_packaged_watchlist_intraday_check
+
+        parser = ArgumentParser()
+        parser.add_argument("--verify-watchlist-intraday", required=True)
+        parser.add_argument("--verify-preferences-roundtrip", action="store_true")
+        parser.add_argument("--verify-roundtrip-symbol")
+        options, _ = parser.parse_known_args()
+        if options.verify_roundtrip_symbol and not options.verify_preferences_roundtrip:
+            parser.error("--verify-roundtrip-symbol requires --verify-preferences-roundtrip")
+        start_packaged_watchlist_intraday_check(
+            window, options.verify_watchlist_intraday,
+            preferences_roundtrip=options.verify_preferences_roundtrip,
+            roundtrip_symbol=options.verify_roundtrip_symbol,
+        )
+    elif "--verify-speed-ranking" in sys.argv:
+        from argparse import ArgumentParser
+        from rsi_monitor.ui.packaged_speed_check import start_packaged_speed_check
+
+        parser = ArgumentParser()
+        parser.add_argument("--verify-speed-ranking", required=True)
+        parser.add_argument("--verify-speed-symbol")
+        options, _ = parser.parse_known_args()
+        start_packaged_speed_check(window, options.verify_speed_ranking, options.verify_speed_symbol)
     sys.exit(application.exec())

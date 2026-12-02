@@ -44,6 +44,7 @@ class MarketBar:
     close: float
     volume: float
     amount: float | None = None
+    turnover_rate: float | None = None
 
 
 @dataclass(frozen=True)
@@ -55,6 +56,9 @@ class ChartSeries:
     previous_close: float | None = None
     is_stale: bool = False
     auction_bars: tuple[MarketBar, ...] = ()
+    adjustment: str = "qfq"
+    adjusted_latest_price: float | None = None
+    adjusted_latest_timestamp: datetime | None = None
 
 
 class MarketDataError(RuntimeError):
@@ -80,12 +84,16 @@ class HistoricalMarketDataProvider(MarketDataProvider):
 class ChartMarketDataProvider(HistoricalMarketDataProvider):
     """可按图表周期提供 OHLCV 数据的行情接口。"""
 
+    chart_adjustments: tuple[str, ...] = ("qfq",)
+
     @abstractmethod
-    def fetch_chart_series(self, period: str, limit: int) -> ChartSeries:
+    def fetch_chart_series(
+        self, period: str, limit: int, adjustment: str = "qfq"
+    ) -> ChartSeries:
         """返回按时间升序排列的图表数据。"""
 
     def fetch_chart_series_before(
-        self, period: str, before: datetime, limit: int
+        self, period: str, before: datetime, limit: int, adjustment: str = "qfq"
     ) -> ChartSeries | None:
         """按指定时间之前加载一段历史图表数据；不支持时返回空值。"""
         return None

@@ -28,12 +28,16 @@ ResultT = TypeVar("ResultT")
 
 
 class TencentChinaMarketDataProvider(ChartMarketDataProvider):
-    """获取中国 A 股/ETF 实时价、分钟线和前复权长周期 K 线。"""
+    """获取中国 A 股/ETF 实时价、分钟线和前/后复权长周期 K 线。"""
+
+    chart_adjustments = ("qfq", "hfq")
 
     _QUOTE_URL = "https://qt.gtimg.cn/q="
     _MINUTE_KLINE_URL = "https://ifzq.gtimg.cn/appstock/app/kline/mkline"
-    _LONG_KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/fqkline/get"
-    _INTRADAY_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
+    _LONG_KLINE_URL = "https://web.ifzq.gtimg.cn/appstock/app/newfqkline/get"
+    _LONG_KLINE_FALLBACK_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/newfqkline/get"
+    _INTRADAY_URL = "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/minute/query"
+    _INTRADAY_FALLBACK_URL = "https://web.ifzq.gtimg.cn/appstock/app/minute/query"
     _FIVE_DAY_URL = "https://web.ifzq.gtimg.cn/appstock/app/day/query"
 
     def __init__(
@@ -46,7 +50,7 @@ class TencentChinaMarketDataProvider(ChartMarketDataProvider):
         cache_directory: Path | None = None,
     ) -> None:
         if not re.fullmatch(r"\d{6}", symbol.strip()):
-            raise ValueError("中国 A 股和 ETF 代码必须是六位数字")
+            raise ValueError("A 股、ETF 和可转债代码必须是六位数字")
         if interval not in {"1min", "5min", "15min"}:
             raise ValueError("仅支持 1min、5min、15min 监控周期")
         self._symbol = symbol.strip()
@@ -91,19 +95,25 @@ class TencentChinaMarketDataProvider(ChartMarketDataProvider):
             for bar in series.bars[-limit:]
         ]
 
-    def fetch_chart_series(self, period: str, limit: int) -> ChartSeries:
+    def fetch_chart_series(
+        self, period: str, limit: int, adjustment: str = "qfq"
+    ) -> ChartSeries:
         if period not in CHART_PERIODS:
             raise ValueError(f"不支持的图表周期：{period}")
         if limit < 1:
             raise ValueError("limit 必须大于 0")
+        if adjustment not in self.chart_adjustments:
+            raise ValueError(f"不支持的复权方式：{adjustment}")
+        if period not in {"day", "week", "month", "year"}:
+            adjustment = "qfq"
         try:
             series = self._retry(
-                lambda: self._fetch_chart_series_once(period, limit),
+                lambda: self._fetch_chart_series_once(period, limit, adjustment),
                 f"{period} K 线",
             )
         except MarketDataError:
             cached = (
-                self._cache.load_series(self._symbol, period)
+                self._cache.load_series(self._symbol, period, adjustment)
                 if self._cache is not None
                 else None
             )
@@ -116,17 +126,19 @@ class TencentChinaMarketDataProvider(ChartMarketDataProvider):
         return self._attach_auction_history(series)
 
     def fetch_chart_series_before(
-        self, period: str, before: datetime, limit: int
+        self, period: str, before: datetime, limit: int, adjustment: str = "qfq"
     ) -> ChartSeries | None:
-        """加载日线或周线中指定 K 线之前的数据。"""
-        if period not in {"day", "week"}:
+        """加载日线、周线或月线中指定 K 线之前的数据。"""
+        if period not in {"day", "week", "month"}:
             return None
         if limit < 1:
             raise ValueError("limit 必须大于 0")
+        if adjustment not in self.chart_adjustments:
+            raise ValueError(f"不支持的复权方式：{adjustment}")
         end_date = before.date() - timedelta(days=1)
         return self._retry(
             lambda: self._fetch_long_kline_series(
-                period, limit, end_date, allow_empty=True
+                period, limit, end_date, allow_empty=True, adjustment=adjustment
             ),
             f"{period} 历史 K 线",
         )
@@ -303,11 +315,17 @@ class TencentChinaMarketDataProvider(ChartMarketDataProvider):
         for index in range(start_index, start_index + 10, 2):
             price = TencentChinaMarketDataProvider._field_float(fields, index)
             volume = TencentChinaMarketDataProvider._field_float(fields, index + 1)
-            if price is not None and price > 0 and volume is not None:
+            if price is not None and price > 0 and volume is not None and volume >= 0:
                 levels.append((price, volume))
+            else:
+                levels.append((0.0, 0.0))
+        while levels and levels[-1] == (0.0, 0.0):
+            levels.pop()
         return tuple(levels)
 
-    def _fetch_chart_series_once(self, period: str, limit: int) -> ChartSeries:
+    def _fetch_chart_series_once(
+        self, period: str, limit: int, adjustment: str = "qfq"
+    ) -> ChartSeries:
         if period == "intraday":
             return self._fetch_intraday_series()
         if period == "five_day":
@@ -318,8 +336,10 @@ class TencentChinaMarketDataProvider(ChartMarketDataProvider):
             source = self._fetch_minute_kline_series("60min", min(limit * 2, 320))
             return replace(source, period=period, bars=self._aggregate_pairs(source.bars)[-limit:])
         if period in {"day", "week", "month"}:
-            return self._fetch_long_kline_series(period, limit)
-        source = self._fetch_long_kline_series("month", min(limit * 12, 600))
+            return self._fetch_long_kline_series(period, limit, adjustment=adjustment)
+        source = self._fetch_long_kline_series(
+            "month", min(limit * 12, 600), adjustment=adjustment
+        )
         return replace(source, period="year", bars=self._aggregate_years(source.bars)[-limit:])
 
     def _fetch_minute_kline_series(self, period: str, limit: int) -> ChartSeries:
@@ -334,16 +354,36 @@ class TencentChinaMarketDataProvider(ChartMarketDataProvider):
         return self._create_series(node, period, bars[-limit:])
 
     def _fetch_long_kline_series(
-        self, period: str, limit: int, end_date=None, allow_empty: bool = False
+        self, period: str, limit: int, end_date=None, allow_empty: bool = False,
+        adjustment: str = "qfq",
     ) -> ChartSeries | None:
         end_text = "" if end_date is None else end_date.strftime("%Y-%m-%d")
-        parameters = {"param": f"{self._market_symbol},{period},,{end_text},{limit},qfq"}
-        payload = self._request_json(f"{self._LONG_KLINE_URL}?{urlencode(parameters)}")
+        parameters = {"param": f"{self._market_symbol},{period},,{end_text},{limit},{adjustment}"}
+        query = urlencode(parameters)
+        try:
+            payload = self._request_json(f"{self._LONG_KLINE_URL}?{query}")
+        except (
+            HTTPError,
+            URLError,
+            OSError,
+            TimeoutError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            MarketDataError,
+        ) as error:
+            self._logger.warning(
+                "%s %s K 线主接口不可用，切换备用接口：%s",
+                self._symbol, period, error,
+            )
+            payload = self._request_json(f"{self._LONG_KLINE_FALLBACK_URL}?{query}")
         node = self._payload_node(payload)
-        adjusted_key = f"qfq{period}"
+        adjusted_key = f"{adjustment}{period}"
         if adjusted_key in node:
             entries = node[adjusted_key]
-        elif period in node:
+        elif period in node and not any(
+            f"{other}{period}" in node for other in self.chart_adjustments
+        ):
+            # 指数和没有除权事件的证券只返回原始周期字段；其复权前后价格相同。
             entries = node[period]
         else:
             # A missing field means the response is malformed (or the
@@ -355,19 +395,78 @@ class TencentChinaMarketDataProvider(ChartMarketDataProvider):
         bars = tuple(self._parse_long_kline_entry(entry) for entry in entries)
         if not bars and allow_empty:
             return None
-        return self._create_series(node, period, bars[-limit:])
+        series = self._create_series(node, period, bars[-limit:])
+        if adjustment == "hfq":
+            latest_timestamp = None
+            if end_date is None:
+                fields = node.get("qt", {}).get(self._market_symbol, [])
+                for value in fields:
+                    if re.fullmatch(r"\d{14}", str(value)):
+                        try:
+                            latest_timestamp = datetime.strptime(str(value), "%Y%m%d%H%M%S").replace(
+                                tzinfo=self._timezone
+                            )
+                        except ValueError:
+                            pass
+                        break
+            series = replace(
+                series,
+                adjustment="hfq",
+                previous_close=None,
+                adjusted_latest_price=bars[-1].close if end_date is None else None,
+                adjusted_latest_timestamp=latest_timestamp,
+            )
+        return series
 
     def _fetch_intraday_series(self) -> ChartSeries:
+        query = urlencode({"code": self._market_symbol})
+        for endpoint in (self._INTRADAY_URL, self._INTRADAY_FALLBACK_URL):
+            try:
+                payload = self._request_json(f"{endpoint}?{query}")
+                node = self._payload_node(payload)
+                data = node.get("data")
+                if not isinstance(data, dict) or not isinstance(data.get("data"), list):
+                    raise MarketDataError(f"{self._symbol} 未返回分时数据")
+                bars = self._parse_trend_entries(str(data.get("date", "")), data["data"])
+                return self._create_series(node, "intraday", bars)
+            except (
+                HTTPError,
+                URLError,
+                OSError,
+                TimeoutError,
+                UnicodeDecodeError,
+                json.JSONDecodeError,
+                MarketDataError,
+            ) as error:
+                self._logger.warning(
+                    "%s 分时接口不可用，切换备用数据：%s（%s）",
+                    self._symbol, endpoint, error,
+                )
+
+        # 五日分时包含每个交易日的完整逐分钟成交数据，可单独取最新一天。
         payload = self._request_json(
-            f"{self._INTRADAY_URL}?{urlencode({'code': self._market_symbol})}"
+            f"{self._FIVE_DAY_URL}?{query}"
         )
         node = self._payload_node(payload)
-        data = node.get("data")
-        if not isinstance(data, dict) or not isinstance(data.get("data"), list):
-            raise MarketDataError(f"{self._symbol} 未返回分时数据")
-        date_text = str(data.get("date", ""))
-        bars = self._parse_trend_entries(date_text, data["data"])
-        return self._create_series(node, "intraday", bars)
+        days = node.get("data")
+        if not isinstance(days, list) or not days:
+            raise MarketDataError(f"{self._symbol} 未返回备用分时数据")
+        candidates = [day for day in days if isinstance(day, dict) and day.get("date")]
+        if not candidates:
+            raise MarketDataError(f"{self._symbol} 备用分时日期为空")
+        latest_day = max(candidates, key=lambda day: str(day["date"]))
+        entries = latest_day.get("data")
+        if not isinstance(entries, list):
+            raise MarketDataError(f"{self._symbol} 最新交易日分时不可用")
+        bars = self._parse_trend_entries(str(latest_day["date"]), entries)
+        series = self._create_series(node, "intraday", bars)
+        previous_close = self._optional_float(latest_day.get("prec"))
+        if previous_close is None:
+            try:
+                previous_close = self._optional_float(node["qt"][self._market_symbol][4])
+            except (KeyError, IndexError, TypeError):
+                pass
+        return replace(series, previous_close=previous_close or series.previous_close)
 
     def _fetch_five_day_series(self) -> ChartSeries:
         payload = self._request_json(
@@ -452,7 +551,15 @@ class TencentChinaMarketDataProvider(ChartMarketDataProvider):
 
     def _parse_long_kline_entry(self, entry: object) -> MarketBar:
         try:
-            timestamp, open_, close, high, low, volume, *_ = entry
+            timestamp, open_, close, high, low, volume, *extra = entry
+            # 第 8 项是该周期的换手率（百分数），不随价格复权方式变化。
+            turnover_rate = self._optional_float(extra[1]) if len(extra) > 1 else None
+            if turnover_rate is not None and turnover_rate < 0:
+                turnover_rate = None
+            # 长周期接口的第 9 项是实际成交额（万元），不随复权方式变化。
+            amount = self._optional_float(extra[2]) if len(extra) > 2 else None
+            if amount is not None:
+                amount = amount * 10_000 if amount >= 0 else None
             return MarketBar(
                 timestamp=datetime.strptime(str(timestamp), "%Y-%m-%d").replace(
                     tzinfo=self._timezone
@@ -462,6 +569,8 @@ class TencentChinaMarketDataProvider(ChartMarketDataProvider):
                 low=float(low),
                 close=float(close),
                 volume=float(volume),
+                amount=amount,
+                turnover_rate=turnover_rate,
             )
         except (TypeError, ValueError) as error:
             raise MarketDataError(f"{self._symbol} 的长周期 K 线格式无效") from error
@@ -473,12 +582,11 @@ class TencentChinaMarketDataProvider(ChartMarketDataProvider):
             raise MarketDataError(f"{self._symbol} 的分时日期无效") from error
         bars: list[MarketBar] = []
         previous_volume = 0.0
-        previous_amount = 0.0
+        previous_amount: float | None = 0.0
         for entry in entries:
             try:
-                time_text, price_text, cumulative_volume_text, cumulative_amount_text = str(
-                    entry
-                ).split()[:4]
+                fields = str(entry).split()
+                time_text, price_text, cumulative_volume_text = fields[:3]
                 if time_text > "1500":
                     continue
                 timestamp = datetime.combine(
@@ -488,11 +596,15 @@ class TencentChinaMarketDataProvider(ChartMarketDataProvider):
                 )
                 price = float(price_text)
                 cumulative_volume = float(cumulative_volume_text)
-                cumulative_amount = float(cumulative_amount_text)
+                cumulative_amount = float(fields[3]) if len(fields) >= 4 else None
             except (TypeError, ValueError) as error:
                 raise MarketDataError(f"{self._symbol} 的分时数据格式无效") from error
             volume = max(cumulative_volume - previous_volume, 0.0)
-            amount = max(cumulative_amount - previous_amount, 0.0)
+            amount = (
+                max(cumulative_amount - previous_amount, 0.0)
+                if cumulative_amount is not None and previous_amount is not None
+                else None
+            )
             previous_volume = cumulative_volume
             previous_amount = cumulative_amount
             bars.append(MarketBar(timestamp, price, price, price, price, volume, amount))
@@ -542,6 +654,11 @@ class TencentChinaMarketDataProvider(ChartMarketDataProvider):
             close=last.close,
             volume=sum(bar.volume for bar in bars),
             amount=sum(amounts) if amounts else None,
+            turnover_rate=(
+                sum(bar.turnover_rate for bar in bars)
+                if all(bar.turnover_rate is not None for bar in bars)
+                else None
+            ),
         )
 
     def _name_from_node(self, node: dict) -> str:
@@ -586,6 +703,48 @@ class TencentChinaMarketDataProvider(ChartMarketDataProvider):
 
     @staticmethod
     def _to_market_symbol(symbol: str) -> str:
+        if symbol.startswith(("92", "4", "8")):
+            return f"bj{symbol}"
         if symbol == "000001":
             return "sh000001"
-        return f"sh{symbol}" if symbol.startswith(("5", "6", "9")) else f"sz{symbol}"
+        if symbol.startswith(("110", "111", "113", "118", "5", "6", "9")):
+            return f"sh{symbol}"
+        return f"sz{symbol}"
+
+
+def fetch_exchange_turnover(timeout_seconds: float) -> tuple[float, datetime]:
+    """Return the two exchanges' cumulative turnover and the older quote time."""
+    request = Request(
+        f"{TencentChinaMarketDataProvider._QUOTE_URL}sh000001,sz399001",
+        headers={"User-Agent": "Mozilla/5.0", "Referer": "https://gu.qq.com/"},
+    )
+    with urlopen(request, timeout=timeout_seconds) as response:
+        if not 200 <= response.status < 300:
+            raise MarketDataError(f"腾讯沪深成交额接口 HTTP 状态码：{response.status}")
+        payload = response.read().decode("gbk")
+
+    timezone = ZoneInfo("Asia/Shanghai")
+    quotes: dict[str, tuple[float, datetime]] = {}
+    for line in payload.splitlines():
+        match = re.fullmatch(r'v_(sh000001|sz399001)="([^"]*)";', line.strip())
+        if match is None:
+            continue
+        symbol, raw_fields = match.groups()
+        fields = raw_fields.split("~")
+        amount = TencentChinaMarketDataProvider._quote_amount(fields)
+        if symbol in quotes or amount is None or amount <= 0 or fields[2] != symbol[2:]:
+            raise MarketDataError("腾讯沪深成交额行情字段无效")
+        try:
+            if not re.fullmatch(r"[0-9]{14}", fields[30]):
+                raise ValueError
+            timestamp = datetime.strptime(fields[30], "%Y%m%d%H%M%S").replace(tzinfo=timezone)
+        except ValueError as error:
+            raise MarketDataError("腾讯沪深成交额行情时间无效") from error
+        quotes[symbol] = amount, timestamp
+
+    if len(quotes) != 2:
+        raise MarketDataError("腾讯沪深成交额行情不完整")
+    (first_amount, first_time), (second_amount, second_time) = quotes.values()
+    if first_time.date() != second_time.date() or abs(first_time - second_time) > timedelta(seconds=30):
+        raise MarketDataError("腾讯沪深成交额行情时间不一致")
+    return first_amount + second_amount, min(first_time, second_time)

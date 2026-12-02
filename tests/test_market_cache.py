@@ -1,5 +1,7 @@
 from datetime import datetime
 
+import pytest
+
 from rsi_monitor.market_data.base import ChartSeries, MarketBar, MarketQuote
 from rsi_monitor.market_data.cache import MarketDataCache
 
@@ -51,3 +53,87 @@ def test_market_cache_round_trips_quote_and_chart_series(tmp_path) -> None:
     assert cached_series.bars == series.bars
     assert cached_series.auction_bars == (auction_bar,)
     assert cached_series.is_stale is True
+
+
+@pytest.mark.parametrize(
+    ("levels", "expected"),
+    (
+        ((), ()),
+        (((2.198, 100),), ((2.198, 100),)),
+        (
+            ((2.198, 100), (0, 0), (2.196, 300)),
+            ((2.198, 100), (0, 0), (2.196, 300)),
+        ),
+        (((0, 0), (2.197, 200)), ((0, 0), (2.197, 200))),
+        ((None, (2.197, 200)), ((0, 0), (2.197, 200))),
+        (((2.198,), (2.197, 200)), ((0, 0), (2.197, 200))),
+        (((0, 0),) * 5, ()),
+        (((2.198, 100),) * 6, ((2.198, 100),) * 5),
+    ),
+)
+def test_cached_order_book_preserves_level_positions(tmp_path, levels, expected) -> None:
+    cache = MarketDataCache(tmp_path)
+    timestamp = datetime.now().astimezone()
+    cache.save_quote(
+        MarketQuote(
+            "159952", 2.199, timestamp, bid_levels=levels, ask_levels=levels
+        )
+    )
+
+    quote = cache.load_quote("159952")
+
+    assert quote is not None
+    assert quote.bid_levels == expected
+    assert quote.ask_levels == expected
+    assert quote.timestamp == timestamp
+    assert quote.is_stale is True
+    assert quote.is_trading is False
+
+
+@pytest.mark.parametrize("cache_kind", ("quote", "day"))
+@pytest.mark.parametrize("corrupt_data", (b"\xff\xfeinvalid utf-8", b"{invalid json"))
+def test_market_cache_ignores_corrupt_files(
+    tmp_path, caplog, cache_kind, corrupt_data
+) -> None:
+    cache = MarketDataCache(tmp_path)
+    path = tmp_path / f"002249_{cache_kind}.json"
+    path.write_bytes(corrupt_data)
+
+    cached = (
+        cache.load_quote("002249")
+        if cache_kind == "quote"
+        else cache.load_series("002249", "day")
+    )
+
+    assert cached is None
+    assert "无法读取行情缓存" in caplog.text
+    assert path.read_bytes() == corrupt_data
+
+
+@pytest.mark.parametrize("cache_kind", ("quote", "day"))
+def test_market_cache_replaces_non_utf8_file_with_valid_data(tmp_path, cache_kind) -> None:
+    cache = MarketDataCache(tmp_path)
+    path = tmp_path / f"002249_{cache_kind}.json"
+    path.write_bytes(b"\xff\xfeinvalid utf-8")
+    timestamp = datetime.now().astimezone()
+
+    if cache_kind == "quote":
+        cache.save_quote(MarketQuote("002249", 9.12, timestamp, name="大洋电机"))
+        cached = cache.load_quote("002249")
+        assert cached is not None
+        assert cached.price == 9.12
+    else:
+        series = ChartSeries(
+            "002249",
+            "大洋电机",
+            "day",
+            (MarketBar(timestamp, 9.10, 9.13, 9.09, 9.12, 200),),
+        )
+        cache.save_series(series)
+        cached = cache.load_series("002249", "day")
+        assert cached is not None
+        assert cached.bars == series.bars
+
+    assert cached.name == "大洋电机"
+    assert cached.is_stale is True
+    assert "大洋电机" in path.read_text(encoding="utf-8")

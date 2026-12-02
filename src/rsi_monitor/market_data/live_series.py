@@ -15,6 +15,10 @@ def apply_live_quote(
         or quote.is_stale
         or not quote.is_trading
         or not series.bars
+        # 后复权价格含累计分红和送转调整，不能混入未复权实时价格。
+        # 此模式通过行情源定时刷新完整的最新复权 K 线。
+        or series.adjustment == "hfq"
+        or (series.is_stale and series.period in {"intraday", "five_day"})
     ):
         return series
 
@@ -78,6 +82,11 @@ def _update_bar(
         close=quote.price,
         volume=bar.volume + volume_delta,
         amount=(bar.amount + amount_delta) if bar.amount is not None else None,
+        turnover_rate=(
+            quote.turnover_rate
+            if period == "day" and quote.turnover_rate is not None
+            else bar.turnover_rate
+        ),
     )
 
 
@@ -99,6 +108,7 @@ def _new_bar(
         close=quote.price,
         volume=volume_delta,
         amount=amount_delta if quote.cumulative_amount is not None else None,
+        turnover_rate=quote.turnover_rate if period == "day" else None,
     )
 
 
