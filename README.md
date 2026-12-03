@@ -4,7 +4,7 @@ RSIWatch 是 Windows 桌面行情工具，提供自选管理、透明置顶行�
 
 ## Windows 下载
 
-[下载 RSIWatch 简洁版（Windows 64 位）](https://github.com/ChunLinH/RSI/releases/download/rsiwatch-compact-2026-12-02/RSIWatch-compact-2026-12-02-win64.zip)
+[下载 RSIWatch 简洁版（Windows 64 位）](https://github.com/ChunLinH/RSI/releases/download/rsiwatch-compact-2026-12-03/RSIWatch-compact-2026-12-03-win64.zip)
 
 解压到单独文件夹，双击 `RSIWatch.exe`。程序已内置运行库，无需安装 Python。首次运行会生成 `config/settings.ini`。
 

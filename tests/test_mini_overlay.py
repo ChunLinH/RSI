@@ -115,7 +115,7 @@ def test_overlay_shows_name_rsi_price_and_change_percent(qtbot) -> None:
     assert overlay.windowFlags() & Qt.WindowType.WindowDoesNotAcceptFocus
 
 
-def test_intraday_sparkline_spreads_morning_prices_and_repaints_in_place(qtbot) -> None:
+def test_intraday_sparkline_uses_full_session_width_and_repaints_in_place(qtbot) -> None:
     clicked = []
     overlay = MiniOverlay(lambda: None, lambda: None, lambda: None, clicked.append)
     qtbot.addWidget(overlay)
@@ -142,12 +142,22 @@ def test_intraday_sparkline_spreads_morning_prices_and_repaints_in_place(qtbot) 
     assert sparkline._points == ((0.0, 10.0), (0.25, 10.2), (0.5, 10.5))
     morning_image = overlay.grab().toImage()
     trace = sparkline.grab().toImage()
-    assert any(
-        pixel.alpha() > 50 and pixel.red() > pixel.green() + 50
-        for x in range(trace.width() * 3 // 4, trace.width())
-        for y in range(trace.height())
-        if (pixel := trace.pixelColor(x, y)).isValid()
-    )
+    def rightmost_red_pixel() -> int:
+        return max(
+            x
+            for x in range(trace.width())
+            for y in range(trace.height())
+            if (pixel := trace.pixelColor(x, y)).alpha() > 50
+            and pixel.red() > pixel.green() + 50
+        )
+
+    assert abs(rightmost_red_pixel() - trace.width() / 2) <= 2
+
+    for hour, minute, fraction in [(9, 40, 1 / 24), (13, 0, 0.5), (14, 0, 0.75), (15, 0, 1.0)]:
+        latest = replace(bars[-1], timestamp=datetime(2026, 12, 2, hour, minute))
+        overlay.set_rows([replace(row, intraday=replace(intraday, bars=(bars[0], latest)))])
+        trace = sparkline.grab().toImage()
+        assert abs(rightmost_red_pixel() - (2 + fraction * (trace.width() - 4))) <= 2
 
     live = replace(bars[-1], close=9.8)
     overlay.set_rows([replace(row, intraday=replace(intraday, bars=(*bars[:-1], live)))])

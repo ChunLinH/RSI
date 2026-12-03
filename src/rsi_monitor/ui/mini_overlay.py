@@ -159,13 +159,11 @@ class _IntradaySparkline(QWidget):
         center_price = (high + low) / 2
         scale = max(center_price * 0.001, (high - low) / 2)
         center_y = self.height() / 2
-        start_ratio = self._points[0][0]
-        time_span = self._points[-1][0] - start_ratio
-        x_scale = (self.width() - 4) / time_span if time_span > 0 else 0.0
+        x_scale = self.width() - 4
         y_scale = (center_y - 2) / scale
         points = [
             QPointF(
-                2.0 + (ratio - start_ratio) * x_scale,
+                2.0 + ratio * x_scale,
                 center_y - (price - center_price) * y_scale,
             )
             for ratio, price in self._points
@@ -180,15 +178,15 @@ class _IntradaySparkline(QWidget):
         endpoint = points[-1]
         if previous_close is not None:
             reference_y = center_y - (previous_close - center_price) * y_scale
-            painter.setPen(QPen(QColor(176, 176, 176, 110), 0.6, Qt.PenStyle.DotLine))
+            painter.setPen(QPen(QColor(176, 176, 176, 110), 0.4, Qt.PenStyle.DotLine))
             painter.drawLine(QPointF(1, reference_y), QPointF(self.width() - 1, reference_y))
         painter.setPen(QPen(
-            color, 0.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin,
+            color, 0.5, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin,
         ))
         painter.drawPath(line)
         painter.setPen(Qt.PenStyle.NoPen)
         painter.setBrush(color)
-        painter.drawEllipse(endpoint, 0.9, 0.9)
+        painter.drawEllipse(endpoint, 0.55, 0.55)
 
 
 class MiniOverlay(QWidget):
