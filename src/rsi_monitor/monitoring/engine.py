@@ -1,5 +1,5 @@
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, time as clock_time
 import logging
@@ -16,7 +16,10 @@ from rsi_monitor.market_data.base import (
     MarketBar,
     MarketQuote,
 )
-from rsi_monitor.notifications.base import NotificationProvider
+from rsi_monitor.market_data.chart_periods import CHART_PERIOD_LABELS
+from rsi_monitor.monitoring.rule_monitor import RuleMonitor
+from rsi_monitor.monitoring.rules import WatchRule
+from rsi_monitor.notifications.base import NotificationMessage, NotificationProvider
 from rsi_monitor.notifications.formatters import create_signal_notification
 from rsi_monitor.signals.evaluator import SignalCondition, SignalDetector, SignalEvent
 
@@ -31,6 +34,7 @@ class MonitorSnapshot:
     connection_status: str
     price_history: tuple[float, ...]
     opening_auction_bars: tuple[MarketBar, ...] = ()
+    rule_notification: str = ""
 
 
 class MonitorEngine:
@@ -63,6 +67,17 @@ class MonitorEngine:
         self._history_retry_delay_seconds = history_retry_delay_seconds
         self._next_history_retry_at = 0.0
         self._logger = logging.getLogger(__name__)
+        self._rule_monitor = RuleMonitor(provider, ())
+        self._legacy_rsi_enabled = True
+
+    def configure_rules(
+        self, rules: Iterable[WatchRule], *, legacy_rsi_enabled: bool = True
+    ) -> None:
+        """Apply the watchlist's rules together for the next quote update."""
+        rules = tuple(rules)
+        if self._rule_monitor.rules != rules:
+            self._rule_monitor = RuleMonitor(self._provider, rules)
+        self._legacy_rsi_enabled = legacy_rsi_enabled
 
     def update_signal_thresholds(self, buy_threshold: float, sell_threshold: float) -> None:
         """更新当前监控项的阈值，且不会因更新操作立即产生通知。"""
@@ -73,6 +88,7 @@ class MonitorEngine:
 
     def tick(self, *, alerts_enabled: Callable[[], bool] | None = None) -> MonitorSnapshot:
         quote = self._provider.fetch_latest_quote()
+        rule_notification = ""
         self._logger.debug("已获取 %s 行情：%.4f", quote.symbol, quote.price)
         history_ready = True
         if isinstance(self._provider, HistoricalMarketDataProvider):
@@ -104,11 +120,12 @@ class MonitorEngine:
             else:
                 notification_status = "未发送（已收盘）"
 
-        if alerts_enabled is not None and not alerts_enabled():
+        notifying = alerts_enabled is None or alerts_enabled()
+        if not notifying:
             event = SignalEvent(SignalCondition.NONE, False)
             notification_status = "提醒已暂停"
 
-        if event.should_notify:
+        if event.should_notify and self._legacy_rsi_enabled:
             message = create_signal_notification(
                 quote,
                 rsi,
@@ -129,6 +146,39 @@ class MonitorEngine:
                 notification_status = f"发送失败：{error}"
                 self._logger.exception("发送 %s 信号通知失败", quote.symbol)
 
+        rule_monitor = self._rule_monitor
+        if not notifying:
+            rule_monitor.pause()
+        else:
+            for rule, match in rule_monitor.update(quote):
+                if rule_monitor is not self._rule_monitor or (
+                    alerts_enabled is not None and not alerts_enabled()
+                ):
+                    rule_monitor.pause()
+                    break
+                period = self._rule_period_label(rule.period)
+                name = quote.name.strip()
+                instrument = f"{name}（{quote.symbol}）" if name and name != quote.symbol else quote.symbol
+                title = f"{instrument}｜{period}｜{match.description}"
+                rule_notification = title
+                message = NotificationMessage(
+                    title=title,
+                    content="\n".join(
+                        (
+                            title,
+                            f"现价：{quote.price:.3f}",
+                            f"时间：{quote.timestamp:%Y-%m-%d %H:%M:%S}",
+                        )
+                    ),
+                )
+                try:
+                    result = self._notifier.send(message)
+                    notification_status = result.status
+                    self._logger.log(logging.INFO if result.sent else logging.WARNING, "%s：%s", title, result.status)
+                except Exception:
+                    notification_status = "盯盘通知发送失败"
+                    self._logger.exception("发送 %s 盯盘通知失败", quote.symbol)
+
         return MonitorSnapshot(
             quote=quote,
             rsi=rsi,
@@ -142,6 +192,7 @@ class MonitorEngine:
                 if isinstance(self._provider, ChartMarketDataProvider)
                 else ()
             ),
+            rule_notification=rule_notification,
         )
 
     def fetch_display_quote(self) -> MarketQuote:
@@ -197,6 +248,13 @@ class MonitorEngine:
             self._history_initialized = True
         self._update_active_bar_price(quote)
         return True
+
+    @staticmethod
+    def _rule_period_label(period: str) -> str:
+        if period == "quote":
+            return "实时行情"
+        chart_period = period + "in" if period.endswith("m") else period
+        return CHART_PERIOD_LABELS.get(chart_period, period)
 
     @staticmethod
     def _connection_status(quote: MarketQuote, history_ready: bool) -> str:

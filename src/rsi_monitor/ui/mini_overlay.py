@@ -456,8 +456,10 @@ class MiniOverlay(QWidget):
         menu.addAction(action)
         return menu
 
-    def show_display_settings(self) -> None:
-        self._display_menu.popup(self._display_button.mapToGlobal(self._display_button.rect().bottomLeft()))
+    def show_display_settings(self, *, position: QPoint | None = None) -> None:
+        if position is None:
+            position = self._display_button.mapToGlobal(self._display_button.rect().bottomLeft())
+        self._display_menu.popup(position)
 
     def hidden_fields(self) -> frozenset[str]:
         return self._hidden_fields

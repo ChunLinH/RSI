@@ -160,14 +160,15 @@ def test_sector_lookup_does_not_apply_previous_stock_info(speed_window, qtbot):
     first_started = Event()
     release_first = Event()
     calls = []
+    concepts = ("商业航天", "海工装备", "风电", "绿色电力", "储能")
 
     def fetch(symbol):
         calls.append(symbol)
         if symbol == "301216":
             first_started.set()
             release_first.wait(3)
-            return SectorOverview(symbol, "塑料", "PEEK材料", -1.0, "万凯新材")
-        return SectorOverview(symbol, "风电设备", "商业航天", 2.0, "金风科技")
+            return SectorOverview(symbol, "塑料", ("PEEK材料",), "万凯新材")
+        return SectorOverview(symbol, "风电设备", concepts, "金风科技")
 
     window._sector_info_fetcher = fetch
     try:
@@ -179,7 +180,7 @@ def test_sector_lookup_does_not_apply_previous_stock_info(speed_window, qtbot):
         release_first.set()
         qtbot.waitUntil(lambda: window._sector_active_symbol is None and not window._intraday_chart._sector_info.loading)
         assert window._intraday_chart._sector_info.industry == "风电设备"
-        assert window._intraday_chart._sector_info.linkage == "商业航天"
+        assert window._intraday_chart._sector_info.concepts == concepts
         assert calls == ["301216", "002202"]
         window._select_chart_period("day")
         assert window._intraday_chart._sector_info.industry == "风电设备"

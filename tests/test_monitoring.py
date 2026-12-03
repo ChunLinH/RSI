@@ -1,4 +1,4 @@
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from rsi_monitor.indicators.rsi import RsiCalculator
 import pytest
@@ -13,6 +13,7 @@ from rsi_monitor.market_data.base import (
     MarketQuote,
 )
 from rsi_monitor.monitoring.engine import MonitorEngine
+from rsi_monitor.monitoring.rules import RuleCondition, WatchRule
 from rsi_monitor.notifications.base import (
     NotificationMessage,
     NotificationResult,
@@ -36,6 +37,102 @@ class CollectingNotifier(NotificationService):
     def send(self, message: NotificationMessage) -> NotificationResult:
         self.messages.append(message)
         return NotificationResult(sent=True, status="已发送")
+
+
+def test_watch_rule_ignores_cached_quotes_and_rearms_without_replaying() -> None:
+    timestamp = datetime(2026, 12, 3, 10)
+
+    class QuoteProvider(MarketDataProvider):
+        def fetch_latest_quote(self) -> MarketQuote:
+            return next(quotes)
+
+    quotes = iter(
+        MarketQuote("TEST", price, timestamp + timedelta(seconds=index), is_stale=stale)
+        for index, (price, stale) in enumerate(
+            ((11, False), (9, False), (11, True), (11, False),
+             (9, False), (11, False), (11, False), (9, False), (11, False))
+        )
+    )
+    notifier = CollectingNotifier()
+    engine = MonitorEngine(
+        provider=QuoteProvider(),
+        rsi_calculator=RsiCalculator(3),
+        signal_detector=SignalDetector(30, 70),
+        notifier=notifier,
+        price_history_size=10,
+    )
+    engine.configure_rules(
+        (WatchRule("price", "price", "quote", "live", (RuleCondition("price", "gt", (10,)),)),),
+        legacy_rsi_enabled=False,
+    )
+
+    for _ in range(3):
+        engine.tick()
+    assert notifier.messages == []
+    assert engine.tick().notification_status == "已发送"
+
+    engine.tick()
+    engine.tick(alerts_enabled=lambda: False)
+    engine.tick()
+    assert len(notifier.messages) == 1
+    engine.tick()
+    engine.tick()
+    assert len(notifier.messages) == 2
+    assert all("现价 高于 10元" in message.title for message in notifier.messages)
+
+
+def test_close_rules_wait_for_completed_bar_and_share_the_chart_fetch() -> None:
+    minute_end = datetime(2026, 12, 3, 10)
+
+    class ChartProvider(ChartMarketDataProvider):
+        def __init__(self) -> None:
+            self.fetch_count = 0
+
+        def fetch_latest_quote(self) -> MarketQuote:
+            return MarketQuote("TEST", 10, next(timestamps))
+
+        def fetch_recent_quotes(self, limit: int) -> list[MarketQuote]:
+            return []
+
+        def fetch_chart_series(
+            self, period: str, limit: int, adjustment: str = "qfq"
+        ) -> ChartSeries:
+            assert period == "1min"
+            self.fetch_count += 1
+            return ChartSeries(
+                "TEST", "TEST", period,
+                (
+                    MarketBar(minute_end - timedelta(minutes=1), 10, 10, 10, 10, 500),
+                    MarketBar(minute_end, 10, 10, 10, 10, 2000),
+                ),
+            )
+
+    timestamps = iter(minute_end + timedelta(seconds=seconds) for seconds in (-30, -15, 1, 5))
+    provider = ChartProvider()
+    notifier = CollectingNotifier()
+    engine = MonitorEngine(
+        provider=provider,
+        rsi_calculator=RsiCalculator(3),
+        signal_detector=SignalDetector(30, 70),
+        notifier=notifier,
+        price_history_size=10,
+    )
+    engine.configure_rules(
+        WatchRule(f"volume-{threshold}", "volume", "1m", "close", (
+            RuleCondition("volume", "gt", (threshold,)),
+        ))
+        for threshold in (1000, 1500)
+    )
+
+    engine.tick()
+    engine.tick()
+    assert notifier.messages == []
+    assert provider.fetch_count == 1
+    assert engine.tick().notification_status == "已发送"
+    assert len(notifier.messages) == 2
+    engine.tick()
+    assert len(notifier.messages) == 2
+    assert provider.fetch_count == 2
 
 
 def test_engine_runs_full_flow_and_deduplicates_notifications() -> None:

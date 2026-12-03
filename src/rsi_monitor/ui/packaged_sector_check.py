@@ -1,4 +1,4 @@
-"""Verify industry and intraday concept linkage using packaged live data."""
+"""Verify the chart's industry and concepts using packaged live data."""
 
 import json
 from pathlib import Path
@@ -14,7 +14,7 @@ class PackagedSectorCheck(QObject):
         self.panel = window._intraday_chart
         self.directory = directory
         self.before = self.definitions()
-        self.symbols = ("300604", "301216", "002202")
+        self.symbols = ("600198", "002202", "300604")
         self.results = []
         self.phase = "intraday"
         self.started_at = monotonic()
@@ -51,8 +51,8 @@ class PackagedSectorCheck(QObject):
                 return
             if not info.industry:
                 raise RuntimeError(f"{symbol} 未获取所属行业：{info.tooltip}")
-            if symbol == "002202" and "商业航天" not in info.tooltip:
-                raise RuntimeError("金风科技概念列表缺少商业航天")
+            if not 1 <= len(info.concepts) <= 5 or len(set(info.concepts)) != len(info.concepts):
+                raise RuntimeError(f"{symbol} 的概念应显示 1–5 项且不重复：{info.concepts}")
             if not data.series or not data.series.bars or data.loading:
                 return
             if data.period != self.phase or not self.panel.isVisible():
@@ -75,8 +75,8 @@ class PackagedSectorCheck(QObject):
                 self.window._select_chart_period("day")
                 return
             self.results.append({
-                "symbol": symbol, "industry": info.industry, "linkage": info.linkage,
-                "change_percent": info.change_percent, "tooltip": info.tooltip,
+                "symbol": symbol, "industry": info.industry, "concepts": info.concepts,
+                "tooltip": info.tooltip,
                 "daily_bars": len(data.series.bars),
             })
             if len(self.results) == len(self.symbols):
@@ -90,13 +90,19 @@ class PackagedSectorCheck(QObject):
     def verify_sector_header(self) -> None:
         panel = self.panel
         rect = panel._sector_info_rect
+        intraday_tab = panel._period_tab_rects.get("intraday")
         if (
             rect.isEmpty()
-            or rect.left() <= panel._header_quote_rect.right()
-            or rect.right() >= panel._header_time_rect.left()
-            or rect.bottom() >= panel._period_tab_rects["intraday"].top()
+            or panel._header_quote_rect.isEmpty()
+            or rect.left() >= panel._header_quote_rect.left()
+            or rect.top() < panel._header_quote_rect.bottom()
+            or rect.intersects(panel._header_quote_rect)
+            or panel._header_time_rect.isEmpty()
+            or rect.top() <= panel._header_time_rect.bottom()
+            or intraday_tab is None
+            or rect.bottom() >= intraday_tab.top()
         ):
-            raise RuntimeError("板块信息未显示在图表顶部的现价与时间之间")
+            raise RuntimeError("板块信息未显示在名称和现价下方、周期标签上方")
 
     def finish(self, error: str | None = None) -> None:
         self.timer.stop()

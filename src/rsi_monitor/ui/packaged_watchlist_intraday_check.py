@@ -129,7 +129,7 @@ class PackagedWatchlistIntradayCheck(QObject):
         table = window._table
         if (
             not window.isVisible() or not checkbox.isVisible()
-            or checkbox.text() != "全部自选 RSI(6) 提醒"
+            or checkbox.text() != "自选 RSI(6) 提醒"
             or not window._symbol_input.isVisible() or not window._add_button.isVisible()
             or table.columnCount() != 3 or table.rowCount() != len(self.before)
             or any(table.cellWidget(index, 2) is None for index in range(table.rowCount()))
@@ -140,8 +140,61 @@ class PackagedWatchlistIntradayCheck(QObject):
         if not window.grab().save(str(self.directory / "main-window.png")):
             raise RuntimeError("正式程序主窗口截图失败")
 
+        settings = window._settings_button
+        minimize = window._minimize_button
+        if (
+            not settings.isVisible() or settings.geometry().left() <= checkbox.geometry().right()
+            or not minimize.isVisible() or minimize.text() != "− 切换浮窗"
+            or minimize.geometry().top() <= table.geometry().bottom()
+        ):
+            raise RuntimeError("设置入口或底部浮窗提示位置不正确")
+        menu = settings.menu()
+        actions = [action for action in menu.actions() if not action.isSeparator()]
+        if [action.text() for action in actions] != ["浮窗设置", "图表选项", "运行记录", "测试通知", "退出程序"]:
+            raise RuntimeError("主窗口设置菜单项目不正确")
+        if actions[1].menu().actions() != [window._auto_hide_chart_action, window._show_call_auction_action]:
+            raise RuntimeError("图表选项菜单项目不正确")
+        menu.popup(settings.mapToGlobal(settings.rect().bottomLeft()))
+        try:
+            if not menu.isVisible() or not menu.grab().save(str(self.directory / "main-settings.png")):
+                raise RuntimeError("主窗口设置菜单未正常打开")
+        finally:
+            menu.hide()
+        actions[0].trigger()
+        try:
+            if not overlay._display_menu.isVisible() or overlay.isVisible():
+                raise RuntimeError("主窗口打开浮窗设置失败")
+        finally:
+            overlay._display_menu.hide()
+        actions[2].trigger()
+        if not window._events.isVisible():
+            raise RuntimeError("主窗口未打开运行记录")
+        window._events.close()
+
+        tray = window._tray_icon
+        if tray is not None:
+            tray_menu = tray.contextMenu()
+            tray_actions = tray_menu.actions()
+            if [action.text() for action in tray_actions] != ["显示主窗口", "显示浮窗"]:
+                raise RuntimeError("托盘菜单项目不正确")
+            tray_menu.popup(settings.mapToGlobal(settings.rect().bottomLeft()))
+            try:
+                if not tray_menu.grab().save(str(self.directory / "tray-menu.png")):
+                    raise RuntimeError("托盘菜单截图失败")
+            finally:
+                tray_menu.hide()
+            tray_actions[1].trigger()
+            if not overlay.isVisible() or window.isVisible():
+                raise RuntimeError("托盘未能切换到浮窗")
+            tray_actions[0].trigger()
+            if overlay.isVisible() or not window.isVisible():
+                raise RuntimeError("托盘未能恢复主窗口")
+
         overlay.set_hidden_fields(DEFAULT_OVERLAY_HIDDEN_FIELDS)
-        window._show_mini_overlay()
+        minimize.click()
+        QTest.qWait(250)
+        if not overlay.isVisible() or window.isVisible():
+            raise RuntimeError("主窗口最小化未切换到浮窗")
         overlay._display_button.click()
         menu = overlay._display_menu
         try:

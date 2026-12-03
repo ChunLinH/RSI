@@ -56,10 +56,9 @@ class MarketChartData:
 @dataclass(frozen=True)
 class _SectorInfo:
     industry: str | None
-    linkage: str | None
+    concepts: tuple[str, ...]
     tooltip: str
     loading: bool
-    change_percent: float | None
 
 
 class IntradayChartPanel(QWidget):
@@ -275,16 +274,15 @@ class IntradayChartPanel(QWidget):
         self,
         symbol: str,
         industry: str | None = None,
-        linkage: str | None = None,
+        concepts: tuple[str, ...] = (),
         tooltip: str = "",
         *,
         loading: bool = False,
-        change_percent: float | None = None,
     ) -> None:
-        """Update the current security's industry and intraday sector linkage."""
+        """Update the current security's industry and concepts."""
         if self._data is None or self._data.symbol != symbol:
             return
-        info = _SectorInfo(industry, linkage, tooltip, loading, change_percent)
+        info = _SectorInfo(industry, concepts, tooltip, loading)
         if self._sector_info != info:
             self._sector_info = info
             self.update()
@@ -535,7 +533,7 @@ class IntradayChartPanel(QWidget):
 
         title_left, title_gap = 12, 14
         sector_gap = 12
-        sector_width = 122 if self._sector_info is not None else 0
+        sector_width = 100 if self._sector_info is not None else 0
         title_width = int(self._header_time_rect.left() - quote_width - title_left - title_gap
                           - sector_width - sector_gap * (2 if sector_width else 1))
         symbol = f" ({data.symbol})"
@@ -565,25 +563,28 @@ class IntradayChartPanel(QWidget):
         painter.drawText(self._refresh_rect, Qt.AlignmentFlag.AlignCenter, "⟳")
         sector_left = self._header_quote_rect.right() + sector_gap
         sector_right = self._header_time_rect.left() - sector_gap
-        self._draw_sector_info(painter, QRectF(sector_left, 5, sector_right - sector_left, 38))
         cache_status = self._cache_status_text(data)
+        detail_top = self._header_quote_rect.bottom()
+        detail_height = 15
+        detail_right = self._refresh_rect.left() - sector_gap
         if cache_status:
             status_font = painter.font()
             status_font.setPointSizeF(max(status_font.pointSizeF() - 1, 8))
             painter.setFont(status_font)
             painter.setPen(QColor("#ad6800"))
-            status_rect = (
-                QRectF(title_left, 33, sector_left - sector_gap - title_left, 17)
-                if not self._sector_info_rect.isEmpty()
-                else QRectF(self._MAIN_CARD_WIDTH - 390, 33, 320, 17)
-            )
+            status_width = painter.fontMetrics().horizontalAdvance(cache_status)
+            status_rect = QRectF(detail_right - status_width, detail_top, status_width, detail_height)
             painter.drawText(
                 status_rect,
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-                painter.fontMetrics().elidedText(
-                    cache_status, Qt.TextElideMode.ElideRight, int(status_rect.width()),
-                ),
+                cache_status,
             )
+            detail_right = status_rect.left() - sector_gap
+        self._draw_sector_info(
+            painter,
+            QRectF(sector_left, 14, sector_right - sector_left, 22),
+            QRectF(title_left, detail_top, detail_right - title_left, detail_height),
+        )
         painter.restore()
 
     @staticmethod
@@ -883,39 +884,41 @@ class IntradayChartPanel(QWidget):
                 )
                 row_y += row_height
 
-    def _draw_sector_info(self, painter: QPainter, bounds: QRectF) -> None:
+    def _draw_sector_info(self, painter: QPainter, industry_rect: QRectF, concept_rect: QRectF) -> None:
         info = self._sector_info
-        if info is None or bounds.width() < 70:
+        if info is None:
             return
-        self._sector_info_rect = bounds
+        self._sector_info_rect = concept_rect
         painter.save()
         font = painter.font()
         font.setPointSizeF(8.0)
         font.setBold(False)
         painter.setFont(font)
         metrics = painter.fontMetrics()
-        label_width = max(metrics.horizontalAdvance("行业"), metrics.horizontalAdvance("联动")) + 5
-        for index, (label, value) in enumerate((
-            ("行业", info.industry or ("查询中" if info.loading else "—")),
-            ("联动", info.linkage or ("查询中" if info.loading else "暂无明显")),
-        )):
-            row_height = bounds.height() / 2
-            rect = QRectF(bounds.left(), bounds.top() + index * row_height, bounds.width(), row_height)
+        label_width = metrics.horizontalAdvance("行业") + 5
+        placeholder = "查询中" if info.loading else "—"
+        separator = "  ·  "
+        concept_text = separator.join(info.concepts) or placeholder
+        concept_width = int(concept_rect.width() - label_width)
+        if info.concepts and metrics.horizontalAdvance(concept_text) > concept_width:
+            separator_width = metrics.horizontalAdvance(separator) * (len(info.concepts) - 1)
+            per_concept = max(0, (concept_width - separator_width) // len(info.concepts))
+            concept_text = separator.join(
+                metrics.elidedText(name, Qt.TextElideMode.ElideRight, per_concept) for name in info.concepts
+            )
+        alignment = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter
+        for label, value, rect in (
+            ("行业", info.industry or placeholder, industry_rect),
+            ("概念", concept_text, concept_rect),
+        ):
+            if rect.width() <= label_width:
+                continue
             painter.setPen(QColor("#858e96"))
-            painter.drawText(rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, label)
+            painter.drawText(rect, alignment, label)
             value_rect = rect.adjusted(label_width, 0, 0, 0)
-            change = info.change_percent if index == 1 and info.linkage else None
-            if change is not None and isfinite(change):
-                change_text = f"{change:+.2f}%"
-                change_width = metrics.horizontalAdvance(change_text) + 5
-                if metrics.horizontalAdvance(value[:2] + "…") + change_width <= value_rect.width():
-                    change_rect = QRectF(value_rect.right() - change_width, rect.top(), change_width, rect.height())
-                    painter.setPen(QColor("#d6575f" if change > 0 else "#2f956d" if change < 0 else "#858e96"))
-                    painter.drawText(change_rect, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter, change_text)
-                    value_rect.adjust(0, 0, -change_width, 0)
             painter.setPen(QColor("#526c80"))
             display = metrics.elidedText(value, Qt.TextElideMode.ElideRight, int(value_rect.width()))
-            painter.drawText(value_rect, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, display)
+            painter.drawText(value_rect, alignment, display)
         painter.restore()
 
     @staticmethod
@@ -2634,7 +2637,7 @@ class IntradayChartPanel(QWidget):
             and self._sector_info_rect.contains(event.pos())
         ):
             info = self._sector_info
-            tooltip = info.tooltip or f"行业：{info.industry or '—'}\n联动：{info.linkage or '暂无明显'}"
+            tooltip = info.tooltip or f"行业：{info.industry or '—'}\n同花顺概念：{'、'.join(info.concepts) or '—'}"
             QToolTip.showText(event.globalPos(), tooltip, self, self._sector_info_rect.toAlignedRect())
             return True
         if (

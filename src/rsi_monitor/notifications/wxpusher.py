@@ -54,8 +54,9 @@ class WxPusherNotifier(NotificationProvider):
             if response_data.get("code") != 1000:
                 raise RuntimeError(str(response_data.get("msg", "WxPusher 返回未知错误")))
         except (HTTPError, URLError, OSError, TimeoutError, json.JSONDecodeError, RuntimeError) as error:
-            self._logger.exception("WxPusher 通知发送失败：%s", error)
-            return NotificationResult(sent=False, status=f"发送失败：{error}")
+            detail = str(error).replace(self._spt, "已隐藏的通知 ID")
+            self._logger.warning("WxPusher 通知发送失败：%s", detail)
+            return NotificationResult(sent=False, status=f"发送失败：{detail}")
 
         self._logger.info("WxPusher 通知已发送：%s", message.title)
         return NotificationResult(sent=True, status="已发送")

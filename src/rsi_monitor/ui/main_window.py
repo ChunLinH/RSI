@@ -7,17 +7,19 @@ from time import monotonic
 from zoneinfo import ZoneInfo
 
 from PySide6.QtCore import QEvent, QObject, QRunnable, QThreadPool, Qt, QTimer, Signal, Slot
-from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication
+from PySide6.QtGui import QAction, QCloseEvent, QGuiApplication, QPalette
 from PySide6.QtWidgets import (
     QApplication,
     QAbstractItemView,
     QCheckBox,
+    QDialog,
     QHBoxLayout,
     QHeaderView,
     QLabel,
     QLineEdit,
     QMainWindow,
     QMenu,
+    QMessageBox,
     QInputDialog,
     QPushButton,
     QTableWidget,
@@ -50,6 +52,7 @@ from rsi_monitor.market_data.watchlist_intraday import (
 )
 from rsi_monitor.monitoring.engine import MonitorEngine, MonitorSnapshot
 from rsi_monitor.monitoring.session_store import MonitorDefinition
+from rsi_monitor.monitoring.watch_settings import WatchSettings, WeChatSettings
 from rsi_monitor.notifications.base import NotificationResult
 from rsi_monitor.ui.mini_overlay import (
     SORT_MODE_CHANGE,
@@ -59,7 +62,9 @@ from rsi_monitor.ui.mini_overlay import (
     MiniOverlayRow,
 )
 from rsi_monitor.ui.intraday_chart import IntradayChartPanel, MarketChartData
+from rsi_monitor.ui.monitor_rules import MonitorRulesDialog
 from rsi_monitor.ui.preferences import DEFAULT_OVERLAY_HIDDEN_FIELDS, UiPreferences
+from rsi_monitor.ui.wechat_notifications import WeChatNotificationDialog, show_wechat_binding_help
 
 
 @dataclass
@@ -258,6 +263,11 @@ class MainWindow(QMainWindow):
         watchlist_intraday_fetcher: Callable[[str], ChartSeries] | None = None,
         initial_rsi_alerts_enabled: bool = True,
         initial_overlay_hidden_fields: frozenset[str] = DEFAULT_OVERLAY_HIDDEN_FIELDS,
+        watch_settings: WatchSettings = WatchSettings(),
+        watch_settings_saver: Callable[[WatchSettings], None] | None = None,
+        watch_settings_error: str | None = None,
+        default_wechat_settings: WeChatSettings = WeChatSettings(),
+        wechat_test_sender: Callable[[str], NotificationResult] | None = None,
     ) -> None:
         super().__init__()
         self._engine_factory = engine_factory
@@ -313,6 +323,11 @@ class MainWindow(QMainWindow):
         self._session_save_failed = False
         self._preference_saver = preference_saver
         self._rsi_alerts_enabled = initial_rsi_alerts_enabled
+        self._watch_settings = watch_settings
+        self._watch_settings_saver = watch_settings_saver
+        self._watch_settings_error = watch_settings_error
+        self._default_wechat_settings = default_wechat_settings
+        self._wechat_test_sender = wechat_test_sender
         self._chart_data_limit = chart_data_limit
         self._chart_request_id = 0
         self._active_chart_requests: dict[tuple[str, str], int] = {}
@@ -361,6 +376,7 @@ class MainWindow(QMainWindow):
         self._mini_overlay.hidden_fields_changed.connect(self._save_ui_preferences)
         self._mini_overlay.speed_stock_clicked.connect(self._open_speed_stock_chart)
         self._mini_overlay.convertible_rsi_clicked.connect(self._open_convertible_rsi_chart)
+        self._create_settings_menu()
         self._intraday_chart = IntradayChartPanel(
             initial_chart_indicator,
             quote_panel_collapsed=initial_quote_panel_collapsed,
@@ -431,12 +447,35 @@ class MainWindow(QMainWindow):
         add_row.addWidget(self._symbol_input, 1)
         add_row.addWidget(self._add_button)
 
-        self.rsi_alert_checkbox = QCheckBox("全部自选 RSI(6) 提醒")
+        self.rsi_alert_checkbox = QCheckBox("盯盘提醒")
+        self.rsi_alert_checkbox.setObjectName("watchAlertsEnabled")
+        self.rsi_alert_checkbox.setToolTip("启停全部自选的盯盘提醒")
+        rules_button = QPushButton("盯盘规则")
+        rules_button.setObjectName("watchRulesButton")
+        rules_button.clicked.connect(self._show_monitor_rules)
+        self._settings_button = QToolButton()
+        self._settings_button.setText("设置")
+        self._settings_button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self._watchlist_count = QLabel("0 只")
         list_options = QHBoxLayout()
         list_options.addWidget(self.rsi_alert_checkbox)
         list_options.addStretch(1)
-        list_options.addWidget(self._watchlist_count)
+        list_options.addWidget(rules_button)
+        list_options.addWidget(self._settings_button)
+
+        self._minimize_button = QToolButton()
+        self._minimize_button.setText("− 切换浮窗")
+        self._minimize_button.setAutoRaise(True)
+        footer_font = self._minimize_button.font()
+        footer_font.setPointSizeF(max(8, footer_font.pointSizeF() - 1))
+        self._minimize_button.setFont(footer_font)
+        self._minimize_button.clicked.connect(self.showMinimized)
+        self._watchlist_count.setForegroundRole(QPalette.ColorRole.PlaceholderText)
+        self._watchlist_count.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        footer = QHBoxLayout()
+        footer.addWidget(self._minimize_button)
+        footer.addStretch(1)
+        footer.addWidget(self._watchlist_count)
 
         self._watchlist_feedback = QLabel()
         self._watchlist_feedback.setTextFormat(Qt.TextFormat.PlainText)
@@ -487,9 +526,75 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._watchlist_feedback)
         layout.addLayout(list_options)
         layout.addWidget(self._table, 1)
+        layout.addLayout(footer)
         container = QWidget()
         container.setLayout(layout)
         self.setCentralWidget(container)
+
+    def _create_settings_menu(self) -> None:
+        menu = QMenu(self._settings_button)
+        menu.addAction("浮窗设置", self._show_overlay_display_settings)
+        chart_menu = menu.addMenu("图表选项")
+        chart_menu.addAction(self._auto_hide_chart_action)
+        chart_menu.addAction(self._show_call_auction_action)
+        menu.addAction("运行记录", self._events.show)
+        if self._wechat_test_sender is not None:
+            menu.addAction("微信通知", self._show_wechat_notifications)
+            menu.addAction("绑定帮助", lambda: show_wechat_binding_help(self))
+        menu.addAction("测试通知", self.test_notification)
+        menu.addSeparator()
+        menu.addAction("退出程序", self.quit_application)
+        self._settings_button.setMenu(menu)
+
+    def _show_overlay_display_settings(self) -> None:
+        position = self._settings_button.mapToGlobal(self._settings_button.rect().bottomLeft())
+        self._mini_overlay.show_display_settings(position=position)
+
+    def _show_monitor_rules(self) -> None:
+        if self._watch_settings_error:
+            QMessageBox.warning(self, "盯盘设置", self._watch_settings_error)
+            return
+        dialog = MonitorRulesDialog(
+            self._watch_settings.rules, self, legacy_rsi_enabled=self._watch_settings.legacy_rsi_enabled,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            return
+        settings = replace(
+            self._watch_settings, rules=dialog.rules, legacy_rsi_enabled=dialog.legacy_rsi_enabled,
+        )
+        if self._save_watch_settings(settings):
+            for session in self._sessions:
+                self._configure_monitor_rules(session.engine)
+
+    def _show_wechat_notifications(self) -> None:
+        if self._wechat_test_sender is None:
+            return
+        if self._watch_settings_error:
+            QMessageBox.warning(self, "微信通知", self._watch_settings_error)
+            return
+        dialog = WeChatNotificationDialog(
+            self._watch_settings.wechat or self._default_wechat_settings, self._wechat_test_sender, self,
+        )
+        if dialog.exec() == QDialog.DialogCode.Accepted:
+            self._save_watch_settings(replace(self._watch_settings, wechat=dialog.settings))
+
+    def _save_watch_settings(self, settings: WatchSettings) -> bool:
+        if settings == self._watch_settings:
+            return True
+        try:
+            if self._watch_settings_saver is not None:
+                self._watch_settings_saver(settings)
+        except (OSError, TypeError, ValueError, KeyError):
+            self._logger.warning("盯盘设置保存失败", exc_info=False)
+            QMessageBox.warning(self, "保存失败", "无法保存盯盘设置，请检查数据目录和原设置文件。")
+            return False
+        self._watch_settings = settings
+        return True
+
+    def _configure_monitor_rules(self, engine: MonitorEngine) -> None:
+        engine.configure_rules(
+            self._watch_settings.rules, legacy_rsi_enabled=self._watch_settings.legacy_rsi_enabled,
+        )
 
     def _create_system_tray_icon(self) -> None:
         if not self._system_tray_available():
@@ -500,20 +605,8 @@ class MainWindow(QMainWindow):
         )
         tray_icon.setToolTip(self.windowTitle())
         tray_menu = QMenu(self)
-        show_action = tray_menu.addAction("显示主窗口")
-        show_action.triggered.connect(self.restore_from_tray)
-        overlay_action = tray_menu.addAction("显示悬浮窗")
-        overlay_action.triggered.connect(self._show_mini_overlay)
-        display_settings = tray_menu.addAction("浮窗设置")
-        display_settings.triggered.connect(self._mini_overlay.show_display_settings)
-        chart_menu = tray_menu.addMenu("图表选项")
-        chart_menu.addAction(self._auto_hide_chart_action)
-        chart_menu.addAction(self._show_call_auction_action)
-        tray_menu.addAction("运行记录", self._events.show)
-        tray_menu.addAction("测试通知", self.test_notification)
-        tray_menu.addSeparator()
-        quit_action = tray_menu.addAction("退出程序")
-        quit_action.triggered.connect(self.quit_application)
+        tray_menu.addAction("显示主窗口", self.restore_from_tray)
+        tray_menu.addAction("显示浮窗", self._show_mini_overlay)
         tray_icon.setContextMenu(tray_menu)
         tray_icon.activated.connect(self._handle_tray_activation)
         tray_icon.show()
@@ -606,6 +699,8 @@ class MainWindow(QMainWindow):
         period = self._default_monitoring_period
         try:
             engine = self._engine_factory(symbol, period, buy_threshold, sell_threshold)
+            if self._watch_settings_saver is not None or self._watch_settings.rules:
+                self._configure_monitor_rules(engine)
         except (TypeError, ValueError) as error:
             self._logger.exception("无法创建 %s 监控引擎", symbol)
             self._show_watchlist_feedback(f"添加失败：{error}")
@@ -862,9 +957,8 @@ class MainWindow(QMainWindow):
         self._update_mini_overlay()
         self._update_intraday_chart()
         if snapshot.notification_status not in {"等待信号", "提醒已暂停"}:
-            self._append_event(
-                f"{quote.symbol} {snapshot.signal.value}信号，通知{snapshot.notification_status}"
-            )
+            description = snapshot.rule_notification or f"{quote.symbol} {snapshot.signal.value}信号"
+            self._append_event(f"{description}，通知{snapshot.notification_status}")
 
     def _render_table(self) -> None:
         self._table.setRowCount(0)
@@ -1237,12 +1331,11 @@ class MainWindow(QMainWindow):
         self._sector_refresh_at = monotonic() + 30
         if snapshot is not None and snapshot.symbol == symbol:
             self._intraday_chart.set_sector_info(
-                symbol, snapshot.industry, snapshot.linkage, snapshot.tooltip,
-                change_percent=snapshot.change_percent,
+                symbol, snapshot.industry, snapshot.concepts, snapshot.tooltip,
             )
         else:
             if error is not None:
-                self._logger.warning("%s 板块联动更新失败：%s", symbol, error)
+                self._logger.warning("%s 行业及概念更新失败：%s", symbol, error)
             self._intraday_chart.set_sector_info(symbol, tooltip="板块数据暂不可用")
 
     @Slot(str)
@@ -1601,6 +1694,8 @@ class MainWindow(QMainWindow):
                     definition.buy_threshold,
                     definition.sell_threshold,
                 )
+                if self._watch_settings_saver is not None or self._watch_settings.rules:
+                    self._configure_monitor_rules(engine)
             except (TypeError, ValueError) as error:
                 self._logger.warning("无法恢复 %s：%s", definition.symbol, error)
                 self._append_event(f"无法恢复 {definition.symbol}：{error}")

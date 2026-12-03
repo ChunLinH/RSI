@@ -17,8 +17,11 @@ from rsi_monitor.market_data.speed_ranking import fetch_speed_ranking
 from rsi_monitor.market_data.tencent_china import TencentChinaMarketDataProvider
 from rsi_monitor.monitoring.engine import MonitorEngine
 from rsi_monitor.monitoring.session_store import MonitorSessionStore
+from rsi_monitor.monitoring.watch_settings import (
+    WatchSettings, WatchSettingsStore, WeChatSettings, valid_spt,
+)
 from rsi_monitor.monitoring.watchlist_db import SqliteMonitorSessionStore
-from rsi_monitor.notifications.base import NotificationProvider, NotificationResult
+from rsi_monitor.notifications.base import NotificationMessage, NotificationProvider, NotificationResult
 from rsi_monitor.notifications.console import ConsoleNotificationProvider
 from rsi_monitor.notifications.formatters import create_test_notification
 from rsi_monitor.notifications.serverchan import ServerChanNotifier
@@ -52,6 +55,24 @@ def send_test_notification(config: AppConfig, symbol: str, interval: str) -> Not
     return create_notifier(config).send(create_test_notification(symbol, interval))
 
 
+class _WatchNotifier(NotificationProvider):
+    def __init__(self, config: AppConfig, settings: WeChatSettings | None) -> None:
+        self._config = config
+        self._original = create_notifier(config)
+        self.configure(settings)
+
+    def configure(self, settings: WeChatSettings | None) -> None:
+        if settings is None or (not settings.enabled and self._config.notification_provider != "wxpusher"):
+            self._active = self._original
+        else:
+            self._active = WxPusherNotifier(
+                settings.spt, self._config.notification_request_timeout_seconds, settings.enabled,
+            )
+
+    def send(self, message: NotificationMessage) -> NotificationResult:
+        return self._active.send(message)
+
+
 def ensure_config_file(project_root: Path) -> Path:
     """首次运行时从不含密钥的模板创建本地配置。"""
     config_directory = project_root / "config"
@@ -80,6 +101,8 @@ def create_engine(
     buy_rsi_threshold: float,
     sell_rsi_threshold: float,
     cache_directory: Path | None = None,
+    *,
+    notifier: NotificationProvider | None = None,
 ) -> MonitorEngine:
     provider = TencentChinaMarketDataProvider(
         symbol=symbol,
@@ -98,7 +121,7 @@ def create_engine(
             if period != config.signal_rsi_period
         },
         signal_detector=SignalDetector(buy_rsi_threshold, sell_rsi_threshold),
-        notifier=create_notifier(config),
+        notifier=notifier if notifier is not None else create_notifier(config),
         price_history_size=config.price_history_size,
         monitoring_period=monitoring_period,
         history_retry_delay_seconds=config.history_retry_delay_seconds,
@@ -261,9 +284,28 @@ def main() -> None:
             overlay_sort_mode="rsi",
         )
     )
+    watch_settings_store = WatchSettingsStore(_user_data_root(project_root) / "watch_alerts.json")
+    watch_settings_error = None
+    try:
+        watch_settings = watch_settings_store.load()
+    except (OSError, TypeError, ValueError, KeyError):
+        logging.getLogger(__name__).warning("无法读取盯盘设置：%s", watch_settings_store.path)
+        watch_settings_error = "原盯盘设置读取失败，已保留原文件。请检查数据目录中的 watch_alerts.json。"
+        watch_settings = WatchSettings(legacy_rsi_enabled=False)
+    verification_mode = "--verify-watchlist-intraday" in sys.argv
+    notifier = _WatchNotifier(config, None if verification_mode else watch_settings.wechat)
+
+    def save_watch_settings(settings: WatchSettings) -> None:
+        watch_settings_store.save(settings)
+        notifier.configure(None if verification_mode else settings.wechat)
+
+    def test_wechat(spt: str) -> NotificationResult:
+        sender = WxPusherNotifier(spt, config.notification_request_timeout_seconds, enabled=True)
+        return sender.send(NotificationMessage("RSIWatch 测试通知", "RSIWatch 微信 ClawBot 测试通知。"))
+
     window = MainWindow(
         engine_factory=lambda symbol, period, buy, sell: create_engine(
-            config, symbol, period, buy, sell, market_cache_directory
+            config, symbol, period, buy, sell, market_cache_directory, notifier=notifier,
         ),
         initial_symbol=config.symbol,
         monitoring_periods=config.allowed_monitoring_periods,
@@ -272,8 +314,8 @@ def main() -> None:
         default_sell_rsi_threshold=config.sell_rsi_threshold,
         rsi_periods=config.rsi_periods,
         signal_rsi_period=config.signal_rsi_period,
-        test_notification_sender=lambda symbol, interval: send_test_notification(
-            config, symbol, interval
+        test_notification_sender=lambda symbol, interval: notifier.send(
+            create_test_notification(symbol, interval)
         ),
         refresh_interval_seconds=config.refresh_interval_seconds,
         saved_monitors=saved_monitors,
@@ -290,6 +332,16 @@ def main() -> None:
         initial_overlay_sort_mode=preferences.overlay_sort_mode,
         initial_overlay_hidden_fields=preferences.overlay_hidden_fields,
         initial_rsi_alerts_enabled=preferences.rsi_alerts_enabled,
+        watch_settings=watch_settings,
+        watch_settings_saver=save_watch_settings,
+        watch_settings_error=watch_settings_error,
+        default_wechat_settings=WeChatSettings(
+            config.notification_enabled and config.notification_provider == "wxpusher",
+            config.wxpusher_spt
+            if config.notification_provider == "wxpusher" and valid_spt(config.wxpusher_spt)
+            else "",
+        ),
+        wechat_test_sender=test_wechat,
         preference_saver=preferences_store.save,
         chart_refresh_interval_seconds=config.chart_refresh_interval_seconds,
         market_breadth_fetcher=market_breadth_provider.fetch_live,

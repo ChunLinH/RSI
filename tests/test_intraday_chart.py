@@ -800,19 +800,17 @@ def test_sector_info_uses_header_space_and_clears_on_stock_change(qtbot, monkeyp
     qtbot.addWidget(panel)
     data = replace(create_chart_data(), symbol="002202", name="金风科技")
     panel.set_data(data)
-    panel.set_sector_info(
-        data.symbol, "风电设备", "商业航天",
-        "行业：风电设备\n联动：商业航天\n概念：商业航天、风电",
-        change_percent=2.35,
-    )
+    concepts = ("商业航天", "海工装备", "风电", "绿色电力", "储能")
+    panel.set_sector_info(data.symbol, "风电设备", concepts)
     panel.show()
     qtbot.waitExposed(panel)
     panel.grab()
 
     rect = panel._sector_info_rect
     assert not rect.isEmpty()
-    assert rect.left() > panel._header_quote_rect.right()
-    assert rect.right() < panel._header_time_rect.left()
+    assert rect.left() < panel._header_quote_rect.left()
+    assert rect.top() >= panel._header_time_rect.bottom()
+    assert not rect.intersects(panel._header_quote_rect)
     assert rect.bottom() < panel._period_tab_rects["intraday"].top()
     assert not rect.intersects(panel._overview_rect())
     assert panel.size().width() == panel._EXPANDED_WIDTH
@@ -822,20 +820,20 @@ def test_sector_info_uses_header_space_and_clears_on_stock_change(qtbot, monkeyp
     point = rect.center().toPoint()
     event = QHelpEvent(QEvent.Type.ToolTip, point, panel.mapToGlobal(point))
     QApplication.sendEvent(panel, event)
-    assert "商业航天、风电" in messages[-1]
+    assert "、".join(concepts) in messages[-1]
 
     panel.set_quote_panel_collapsed(True)
     panel.grab()
     assert panel._sector_info_rect == rect
     messages.clear()
     QApplication.sendEvent(panel, QHelpEvent(QEvent.Type.ToolTip, point, panel.mapToGlobal(point)))
-    assert "商业航天、风电" in messages[-1]
+    assert "、".join(concepts) in messages[-1]
 
     panel.set_data(replace(data, period="day"))
-    assert panel._sector_info.linkage == "商业航天"
+    assert panel._sector_info.concepts == concepts
     panel.set_data(replace(data, symbol="301216", name="万凯新材"))
     assert panel._sector_info is None
-    panel.set_sector_info(data.symbol, "风电设备", "商业航天")
+    panel.set_sector_info(data.symbol, "风电设备", concepts)
     assert panel._sector_info is None
 
     panel.set_sector_info("301216", loading=True)
